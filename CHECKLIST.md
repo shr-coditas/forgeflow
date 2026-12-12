@@ -13,8 +13,9 @@ Started: 2026-12-12 10:56 IST. Timebox: 180 minutes.
 - [ ] Mid-run change requests, clarification and pause/resume.
 - [x] Minute heartbeat in organizer Factory Floor format (pipeline/heartbeat/done), tested against a validating mock.
 - [ ] HTTP control plane and dashboard; documented organizer reach-back channel.
-- [ ] Independently authored adversarial tests and end-to-end demo.
-- [ ] Real organizer model/heartbeat validation (awaiting details).
+- [x] Independently authored adversarial tests (68 passing) and end-to-end demo (`npm run demo`, 11/11 checks, scripted model incl. mid-run change).
+- [x] One-line model switch via FACTORY_MODEL_URL / FACTORY_MODEL; frontier models refused.
+- [ ] Real model run: needs an API key (e.g. OpenRouter free Qwen Coder) in FACTORY_MODEL_KEY.
 - [ ] Public factory repository and target main delivery (awaiting repositories/job).
 
 ## External inputs pending

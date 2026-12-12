@@ -175,3 +175,23 @@ production package dependency.
 Repository guidance for the target stack is in [docs/target-stack.md](docs/target-stack.md).
 Sunset UI documentation can be supplied through `knowledgeFiles`; no undocumented
 component API is assumed.
+
+## Switch the model in one line
+
+Any OpenAI-compatible endpoint works. Environment variables override `factory.config.json`:
+
+```bash
+export FACTORY_MODEL_URL=https://openrouter.ai/api/v1   # base URL or full /chat/completions URL
+export FACTORY_MODEL=qwen/qwen3-coder:free              # model id; FACTORY_REVIEWER_MODEL is optional
+export FACTORY_MODEL_KEY=...                            # API key, never committed
+npm start -- probe                                      # verifies auth, JSON output and usage reporting
+```
+
+Claude, GPT and Gemini model ids are refused at runtime.
+
+## End-to-end rehearsal without a model
+
+`npm run demo` builds a fixture repository and serves a scripted OpenAI-compatible model over
+HTTP. It then runs the whole pipeline (probe, analysis, spec, plan, develop, a mid-run change
+request, gates, independent review, merge to `main`) and reports to a validating Factory Floor
+stand-in. It prints PASS/FAIL for 11 independent checks.

@@ -50,9 +50,25 @@ export type Config = z.infer<typeof ConfigSchema>;
 export async function loadConfig(path = 'factory.config.json'): Promise<Config> {
   const c = ConfigSchema.parse(JSON.parse(await readFile(path, 'utf8')));
   c.dataDir = resolve(c.dataDir); c.worktreeRoot = resolve(c.worktreeRoot);
+  applyModelOverrides(c, process.env);
   for (const model of [c.model.model, c.model.reviewerModel].filter(Boolean)) {
     if (!c.model.approvedOpenWeightModels.includes(model!)) throw new Error(`Model ${model} is not in approvedOpenWeightModels`);
   }
   if (c.host !== '127.0.0.1' && c.host !== 'localhost' && !process.env[c.controlKeyEnv]) throw new Error('Remote binding requires a control API key');
   return c;
+}
+
+// Frontier models are banned at runtime by the event rules; refuse them even if configured.
+const FRONTIER = /claude|anthropic|opus|sonnet|haiku|fable|gpt-|openai\/|gemini|o[134]-/i;
+export function assertOpenWeight(model: string): void {
+  if (FRONTIER.test(model)) throw new Error(`Model ${model} looks like a frontier model; runtime must use free or open-weight models`);
+}
+/** One-line model switch: FACTORY_MODEL_URL (base URL or full endpoint) and FACTORY_MODEL override the file. */
+export function applyModelOverrides(c: Config, env: Record<string, string | undefined>): void {
+  const url = env.FACTORY_MODEL_URL?.trim(), model = env.FACTORY_MODEL?.trim(), reviewer = env.FACTORY_REVIEWER_MODEL?.trim();
+  if (url) c.model.endpoint = HttpUrl.parse(url);
+  if (model) { c.model.model = model; if (!c.model.approvedOpenWeightModels.includes(model)) c.model.approvedOpenWeightModels.push(model); }
+  if (reviewer) { c.model.reviewerModel = reviewer; if (!c.model.approvedOpenWeightModels.includes(reviewer)) c.model.approvedOpenWeightModels.push(reviewer); }
+  if (c.model.protocol === 'openai-chat' && !/\/chat\/completions\/?$/.test(c.model.endpoint)) c.model.endpoint = c.model.endpoint.replace(/\/+$/, '') + '/chat/completions';
+  for (const m of [c.model.model, c.model.reviewerModel].filter((v): v is string => Boolean(v))) assertOpenWeight(m);
 }

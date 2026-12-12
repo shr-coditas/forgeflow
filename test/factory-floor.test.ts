@@ -74,3 +74,16 @@ test('done job produces a done event with a message', () => {
   assert.equal(body.status, 'done');
   assert.match(body.message as string, /abcdef123456/);
 });
+
+test('one-line model switch via env, base URL normalised, frontier models refused', async () => {
+  const { ConfigSchema, applyModelOverrides } = await import('../src/config.js');
+  const base = () => ConfigSchema.parse({ model: { protocol: 'openai-chat', endpoint: 'http://localhost:1/v1/chat/completions', model: 'm', approvedOpenWeightModels: ['m'] } });
+  const c = base();
+  applyModelOverrides(c, { FACTORY_MODEL_URL: 'https://openrouter.ai/api/v1/', FACTORY_MODEL: 'qwen/qwen3-coder:free' });
+  assert.equal(c.model.endpoint, 'https://openrouter.ai/api/v1/chat/completions');
+  assert.equal(c.model.model, 'qwen/qwen3-coder:free');
+  assert.ok(c.model.approvedOpenWeightModels.includes('qwen/qwen3-coder:free'));
+  for (const banned of ['anthropic/claude-sonnet-4', 'openai/gpt-4o', 'google/gemini-2.5-pro']) {
+    assert.throws(() => applyModelOverrides(base(), { FACTORY_MODEL: banned }), /frontier/);
+  }
+});
