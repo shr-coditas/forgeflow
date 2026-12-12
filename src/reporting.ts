@@ -5,6 +5,7 @@ import type { Config } from './config.js';
 import type { Job } from './types.js';
 import { Store } from './store.js';
 import { atomicJson, errorText, now, readJson, redact } from './util.js';
+import { heartbeatEvent, pipelineEvent, stageFor, type Stage } from './factoryFloor.js';
 
 interface Report { id:string; endpoint:string; body:unknown; attempts:number; createdAt:string; error?:string; }
 export function renderTemplate(value:unknown,context:Record<string,unknown>):unknown {
@@ -20,9 +21,15 @@ export function renderTemplate(value:unknown,context:Record<string,unknown>):unk
 }
 export class Reporter {
   private queue:Promise<unknown>=Promise.resolve();
+  private stages=new Map<string,Stage>();
+  private pipelineSent=new Set<string>();
   constructor(readonly config:Config,readonly store:Store){}
   buildPayload(job:Job):Record<string,unknown> {
     if(job.status==='done'&&(!job.integratedCommit||!job.gates.length||job.gates.some(g=>!g.passed)||!job.gates.some(g=>g.name==='independent-review'))) throw new Error('Cannot report done without verified integration');
+    if(this.config.reporting.format==='factory-floor'){
+      const stage=stageFor(job.phase,this.stages.get(job.id));this.stages.set(job.id,stage);
+      return heartbeatEvent(job,stage,this.config.reporting.links);
+    }
     const active=job.tasks.filter(t=>t.state!=='superseded');
     const unknownCalls=job.usage.filter(u=>u.total===null).length+Math.max(0,job.modelCalls-job.usage.length);
     const payload={
@@ -48,6 +55,11 @@ export class Reporter {
       await this.store.artifact(job.id,'heartbeat.json',body);
       if(!this.config.reporting.endpoint){await this.store.event(job.id,'heartbeat.local',{status:job.status});return;}
       const outbox=await this.outbox(job);
+      if(this.config.reporting.format==='factory-floor'&&!this.pipelineSent.has(job.id)){
+        // Stages go first so the dashboard accepts the stage named in the heartbeat.
+        this.pipelineSent.add(job.id);
+        outbox.push({id:randomUUID(),endpoint:this.config.reporting.endpoint,body:pipelineEvent(body.stage as Stage),attempts:0,createdAt:now()});
+      }
       outbox.push({id:randomUUID(),endpoint:this.config.reporting.endpoint,body,attempts:0,createdAt:now()});
       await atomicJson(this.outboxPath(job),outbox);
       await this.flushUnlocked(job);

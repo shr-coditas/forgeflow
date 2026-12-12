@@ -15,9 +15,11 @@
   },
   "execution": { "mode": "docker", "installDependencies": true },
   "reporting": {
-    "endpoint": "http://127.0.0.1:4311/heartbeat",
+    "format": "factory-floor",
+    "endpoint": "http://127.0.0.1:4311/v1/events",
     "questionEndpoint": "http://127.0.0.1:4311/questions",
     "intervalMs": 60000,
+    "timeoutMs": 5000,
     "teamId": "forgeflow",
     "statuses": { "queued":"queued", "running":"running", "paused":"paused", "failed":"failed", "done":"done" }
   },

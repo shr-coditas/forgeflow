@@ -11,7 +11,7 @@ Started: 2026-12-12 10:56 IST. Timebox: 180 minutes.
 - [ ] Build, test, lint, acceptance, security and independent review gates.
 - [ ] Safe integration; only factory creates target commits.
 - [ ] Mid-run change requests, clarification and pause/resume.
-- [ ] Minute heartbeat, durable reporting, token/time/intervention accounting.
+- [x] Minute heartbeat in organizer Factory Floor format (pipeline/heartbeat/done), tested against a validating mock.
 - [ ] HTTP control plane and dashboard; documented organizer reach-back channel.
 - [ ] Independently authored adversarial tests and end-to-end demo.
 - [ ] Real organizer model/heartbeat validation (awaiting details).
@@ -19,9 +19,8 @@ Started: 2026-12-12 10:56 IST. Timebox: 180 minutes.
 
 ## External inputs pending
 
-- Resolve conflict between required open-weight runtime and no-LLM runtime rule.
 - Organizer model URL, authentication, protocol, model ID and capabilities.
-- Organizer heartbeat URL, exact body and five status values.
+- Organizer server address and team token (format now known; see HANDOFF.md).
 - Sunset UI package and documentation.
 - Target repository/problem and personal public factory repository destination.
 

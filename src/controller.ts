@@ -42,7 +42,9 @@ export class Controller {
   async get(id:string):Promise<Job>{const job=this.jobs.get(id)??await this.store.get(id);this.jobs.set(id,job);return job;}
   private startHeartbeat(job:Job):void{if(!this.heartbeats.has(job.id))this.heartbeats.set(job.id,this.reporter.start(job));}
   private stopHeartbeat(job:Job):void{this.heartbeats.get(job.id)?.();this.heartbeats.delete(job.id);}
-  async phase(job:Job,phase:string):Promise<void>{job.phase=phase;await this.store.save(job);await this.store.event(job.id,'job.phase',{phase,revision:job.revision});}
+  async phase(job:Job,phase:string):Promise<void>{job.phase=phase;await this.store.save(job);await this.store.event(job.id,'job.phase',{phase,revision:job.revision});
+    // Organizer spec: report immediately on stage change, never let reporting fail the job.
+    void this.reporter.heartbeat(job).catch(error=>this.store.event(job.id,'heartbeat.error',{error:errorText(error)}));}
   async pause(id:string):Promise<void>{const job=await this.get(id);if(job.status==='done'||job.phase==='integrating')throw new Error('Job cannot be paused during or after integration');job.pauseRequested=true;job.humanInterventions++;await this.store.save(job);if(!this.running.has(id))await this.pauseFor(job,[]);}
   private async pauseFor(job:Job,questions:string[]):Promise<void>{
     job.status='paused';job.phase='awaiting-input';

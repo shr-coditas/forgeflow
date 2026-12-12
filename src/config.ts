@@ -41,7 +41,9 @@ export const ConfigSchema = z.object({
     statuses: z.object({ queued:z.string(), running:z.string(), paused:z.string(), failed:z.string(), done:z.string() }).default({queued:'queued',running:'running',paused:'paused',failed:'failed',done:'done'}),
     bodyTemplate: z.record(z.string(), z.unknown()).optional(),
     teamId: z.string().default('forgeflow'),
-  }).default(() => ({ keyEnv:'FACTORY_REPORT_KEY', intervalMs:60000, timeoutMs:10000, statuses:{queued:'queued',running:'running',paused:'paused',failed:'failed',done:'done'}, teamId:'forgeflow' })),
+    format: z.enum(['generic', 'factory-floor']).default('generic'),
+    links: z.record(z.string(), HttpUrl).optional(),
+  }).default(() => ({ keyEnv:'FACTORY_REPORT_KEY', intervalMs:60000, timeoutMs:10000, statuses:{queued:'queued',running:'running',paused:'paused',failed:'failed',done:'done'}, teamId:'forgeflow', format:'generic' as const })),
   knowledgeFiles: z.array(z.string()).default([]),
 }).strict();
 export type Config = z.infer<typeof ConfigSchema>;

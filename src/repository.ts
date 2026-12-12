@@ -9,7 +9,7 @@ import { runCommand, Executor } from './process.js';
 import { atomicJson, hash, isProtected, isSensitive, readJson, safePath } from './util.js';
 
 export async function git(cwd:string,...args:string[]):Promise<string> {
-  const r=await runCommand('git',['-c','core.hooksPath=/dev/null',...args],cwd,{timeoutMs:120000,maxOutputBytes:2000000});
+  const r=await runCommand('git',['-c','core.hooksPath=/dev/null','-c','core.autocrlf=false',...args],cwd,{timeoutMs:120000,maxOutputBytes:2000000});
   if(r.code!==0) throw new Error(`Git ${args[0]} failed: ${r.stderr||r.stdout}`);
   return r.stdout.trim();
 }
