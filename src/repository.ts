@@ -63,8 +63,9 @@ export async function analyzeRepository(job:Job,config:Config,store:Store):Promi
   const tracked=(await git(root,'ls-files','-z')).split('\0').filter(Boolean);
   if(tracked.length>25000) throw new Error('Repository exceeds 25,000 tracked file limit');
   const files=tracked.filter(p=>!isSensitive(p));
+  // Non-Node repositories (Python, Go, ...) have no package.json: analyse them anyway and let the controller ask.
   const manifestPath=await safePath(root,'package.json');
-  const manifest=await readFile(manifestPath,'utf8');
+  const manifest=existsSync(manifestPath)?await readFile(manifestPath,'utf8'):'{}';
   const pkg=Manifest.parse(JSON.parse(manifest));
   const globs=files.includes('pnpm-workspace.yaml')?parseWorkspaceGlobs(await readFile(await safePath(root,'pnpm-workspace.yaml'),'utf8')):Array.isArray(pkg.workspaces)?pkg.workspaces:pkg.workspaces?.packages??[];
   const workspaces:NonNullable<RepoAnalysis['workspaces']>=[],workspaceManifests=workspacePackageManifests(files,globs),workspaceText:Record<string,string>={};
@@ -97,6 +98,7 @@ export async function analyzeRepository(job:Job,config:Config,store:Store):Promi
     protectedHashes[p]=hash(await readFile(full));
   }
   const warnings:string[]=[];
+  if(manifest==='{}'){const lang=files.some(f=>/(^|\/)(requirements[^/]*\.txt|pyproject\.toml|setup\.py|Pipfile)$/.test(f)||f.endsWith('.py'))?'Python':files.some(f=>f.endsWith('go.mod'))?'Go':files.some(f=>/(^|\/)(pom\.xml|build\.gradle)$/.test(f))?'Java':'unknown';warnings.push(`No package.json: this is a ${lang} repository, not a Node.js project`);stack.push(`language:${lang}`);}
   for(const required of ['build','test']) if(!pkg.scripts[required]) warnings.push(`Mandatory ${required} script is absent; job will require clarification`);
   if(Object.keys(dependencies).some(p=>/sunset/i.test(p))&&!config.knowledgeFiles.length) warnings.push('Sunset UI detected: use repository examples; external API documentation is not configured');
   const result:RepoAnalysis={head,cacheKey,files,scripts:pkg.scripts,packageManager,stack,context,protectedHashes,manifest,warnings,...workspaces.length?{workspaces}:{},...composeFile?{composeFile}:{}};

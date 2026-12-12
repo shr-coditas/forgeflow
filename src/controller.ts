@@ -166,7 +166,12 @@ export class Controller {
         await this.phase(job,'repository-analysis');await prepareRepository(job,this.config,this.store);
         job.analysis??=await analyzeRepository(job,this.config,this.store);await this.store.save(job);
         const missing=['build','test'].filter(s=>!job.analysis!.scripts[s]);
-        if(missing.length)throw new ClarificationNeeded(`Repository lacks mandatory ${missing.join(', ')} scripts. Provide a repository with valid verification scripts; existing tests and manifests cannot be weakened or rewritten by the developer.`);
+        if(missing.length){
+          const lang=job.analysis.stack.find(s=>s.startsWith('language:'))?.slice(9);
+          throw new ClarificationNeeded(lang
+            ?`This repository has no package.json (detected: ${lang} project), so there are no build/test scripts the factory can use as quality gates. The factory delivers Node.js/TypeScript work (Fastify, React, Vitest) and never ships unverified code. Please either (a) point the job at a Node.js repository or branch that has build and test scripts, or (b) add a package.json with build and test scripts to the target branch, then resume.`
+            :`Repository lacks mandatory ${missing.join(', ')} scripts. Provide a repository with valid verification scripts; existing tests and manifests cannot be weakened or rewritten by the developer.`);
+        }
         if(!job.dependenciesInstalled){await this.phase(job,'dependencies');await installDependencies(job,this.config,this.store,this.executor);job.dependenciesInstalled=true;await this.store.save(job);}
         if(!job.servicesStarted){await this.phase(job,'services');await startServices(job.worktree!,job,this.config,this.store);job.servicesStarted=true;await this.store.save(job);}
         if(!job.knowledge){job.knowledge=await loadUiKnowledge(job.worktree!,(job.analysis.workspaces??[]).map(w=>w.path));await this.store.save(job);await this.store.event(job.id,'knowledge.loaded',{sources:job.knowledge.map(k=>k.source),chars:job.knowledge.reduce((n,k)=>n+k.text.length,0)});}
