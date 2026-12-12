@@ -61,17 +61,27 @@ export class ModelClient {
       : z.object({message:z.object({content:z.string().optional(),tool_calls:z.unknown().optional()}).passthrough()}).parse(data).message;
     return {content:message.content??'',toolCalls:message.tool_calls,usage};
   }
-  async structured<T>(job:Job,role:string,system:string,user:string,schema:z.ZodType<T>):Promise<T> {
+  /**
+   * normalize repairs harmless model habits (echoed keys) before strict parsing;
+   * validate runs semantic checks inside the retry loop so the model sees the exact failure.
+   */
+  async structured<T>(job:Job,role:string,system:string,user:string,schema:z.ZodType<T>,opts:{normalize?:(raw:unknown)=>unknown;validate?:(value:T)=>Promise<void>|void}={}):Promise<T> {
     const jsonSchema=z.toJSONSchema(schema) as Record<string,unknown>;
+    delete jsonSchema.$schema; // models echo it back as a data key
     const messages:Message[]=[{role:'system',content:system+'\nReturn only one JSON object matching this schema:\n'+JSON.stringify(jsonSchema)},{role:'user',content:user}];
-    let failure='';
+    let failure='';let lastText='';
     for(let attempt=0;attempt<=this.config.limits.retries;attempt++){
       try{
         const response=await this.request(job,role,messages,jsonSchema);
-        const text=response.content.trim().replace(/^```(?:json)?\s*/,'').replace(/\s*```$/,'');
-        return schema.parse(JSON.parse(text));
+        const text=lastText=response.content.trim().replace(/^```(?:json)?\s*/,'').replace(/\s*```$/,'');
+        let raw=JSON.parse(text) as unknown;
+        if(raw&&typeof raw==='object'&&!Array.isArray(raw))delete (raw as Record<string,unknown>).$schema;
+        if(opts.normalize)raw=opts.normalize(raw);
+        const value=schema.parse(raw);
+        if(opts.validate)await opts.validate(value);
+        return value;
       }catch(error){
-        failure=errorText(error); await this.store.event(job.id,'model.error',{role,attempt,error:failure});
+        failure=errorText(error); await this.store.event(job.id,'model.error',{role,attempt,error:failure.slice(0,1500),output:lastText.slice(0,1500)});lastText='';
         if(/budget|deadline|credential|not explicitly approved|did not report token|HTTP (401|403|404)/i.test(failure)) throw error;
         // Shared GPUs return 502/503 while restarting; the provider asks for a 10-20s wait.
         if(attempt<this.config.limits.retries&&/HTTP (502|503|504)|fetch failed|ECONNRESET|aborted|timeout/i.test(failure))await new Promise(r=>setTimeout(r,15000));

@@ -15,6 +15,8 @@ export const Specification = z.object({
   criteria: z.array(Criterion).min(1).max(40),
   constraints: z.array(z.string().max(2000)).max(30),
   questions: z.array(z.string().min(1).max(1000)).max(10),
+  // Judgement calls made instead of asking; recorded in FACTORY.md and the job trail.
+  decisions: z.array(z.string().min(1).max(1000)).max(30).default([]),
 }).strict();
 export type Specification = z.infer<typeof Specification>;
 export const PlannedTask = z.object({

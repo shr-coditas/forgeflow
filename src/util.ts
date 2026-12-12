@@ -51,3 +51,8 @@ export async function safePath(root: string, path: string, write = false): Promi
   }
   return target;
 }
+
+/** Models often write a full command ("npm run build", "pnpm test") where a package script name is expected. */
+export function scriptName(value: string): string {
+  return value.trim().replace(/^(?:npm|pnpm|yarn)\s+(?:run\s+)?/, '').trim();
+}

@@ -4,7 +4,7 @@ import type { Job, GateResult } from './types.js';
 import { Store } from './store.js';
 import { Executor } from './process.js';
 import { git, protectedIntegrity } from './repository.js';
-import { errorText, safePath } from './util.js';
+import { errorText, safePath, scriptName } from './util.js';
 
 export function scanSecurity(diff:string):string[]{
   const findings:string[]=[];
@@ -37,7 +37,8 @@ export class QualityGates {
     await add('protected-files',async()=>{const issues=await protectedIntegrity(job);return {passed:!issues.length,evidence:issues.join('\n')||'Original tests, manifests, lockfiles and verification configuration match baseline hashes'};});
     if(gates.some(g=>!g.passed))return gates;
     const scriptEvidence=new Map<string,{passed:boolean;evidence:string}>();
-    const checkScript=async(script:string)=>{
+    const checkScript=async(requested:string)=>{
+      const script=scriptName(requested);
       const cached=scriptEvidence.get(script);if(cached)return cached;
       if(!job.analysis!.scripts[script])return {passed:false,evidence:`Mandatory script ${script} is missing`};
       const r=await this.executor.script(job.worktree!,job.analysis!.packageManager,script);

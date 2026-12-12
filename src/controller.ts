@@ -33,11 +33,11 @@ export class Controller {
       if(job.status==='paused'||job.status==='queued')this.startHeartbeat(job);
     }
   }
-  async create(input:unknown):Promise<Job>{
+  async create(input:unknown,options:{report?:boolean}={}):Promise<Job>{
     const parsed=JobInput.parse(input);
     if(parsed.repository.includes('://')){const url=new URL(parsed.repository);if(url.username||url.password)throw new Error('Do not put credentials in repository URLs');}
     const job:Job={id:`job-${randomUUID().slice(0,12)}`,input:parsed,status:'queued',phase:'queued',createdAt:now(),updatedAt:now(),tasks:[],revision:1,changes:[],clarifications:[],humanInterventions:0,usage:[],modelCalls:0,gates:[],commits:[],pauseRequested:false,reporting:{sent:0,failed:0}};
-    this.jobs.set(job.id,job);await this.store.save(job);await this.store.event(job.id,'job.created',{repository:parsed.repository,requirement:parsed.requirement});this.startHeartbeat(job);return job;
+    this.jobs.set(job.id,job);await this.store.save(job);await this.store.event(job.id,'job.created',{repository:parsed.repository,requirement:parsed.requirement});if(options.report!==false)this.startHeartbeat(job);return job;
   }
   async get(id:string):Promise<Job>{const job=this.jobs.get(id)??await this.store.get(id);this.jobs.set(id,job);return job;}
   private startHeartbeat(job:Job):void{if(!this.heartbeats.has(job.id))this.heartbeats.set(job.id,this.reporter.start(job));}
@@ -142,7 +142,8 @@ export class Controller {
     }
   }
   async probe():Promise<Job>{
-    const job=await this.create({repository:'.',requirement:'Model connection probe'});job.status='running';job.phase='model-probe';
+    // The probe is a connectivity check, not a job: it must never appear on the organizer's board.
+    const job=await this.create({repository:'.',requirement:'Model connection probe'},{report:false});job.status='running';job.phase='model-probe';
     try{await this.model.probe(job);job.status='paused';job.phase='probe-complete';}catch(error){job.status='failed';job.error=redact(errorText(error),this.store.secrets);}
     job.endedAt=now();await this.store.save(job);this.stopHeartbeat(job);return job;
   }

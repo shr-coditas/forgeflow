@@ -1,12 +1,13 @@
 import { readFile, writeFile, mkdir, unlink } from 'node:fs/promises';
-import { dirname } from 'node:path';
+import { dirname, join } from 'node:path';
+import { existsSync } from 'node:fs';
 import { z } from 'zod';
 import type { Config } from './config.js';
 import { ChangePlan, Plan, Specification, type Job, type Task, Review } from './types.js';
 import { Store } from './store.js';
 import { ModelClient } from './model.js';
 import { Executor } from './process.js';
-import { errorText, isSensitive, safePath } from './util.js';
+import { errorText, isProtected, isSensitive, safePath, scriptName } from './util.js';
 import { applyChange, validateGraph } from './scheduler.js';
 import { git, protectedIntegrity } from './repository.js';
 
@@ -33,19 +34,83 @@ export class Agents {
     return JSON.stringify({stack:a.stack,packageManager:a.packageManager,scripts:a.scripts,files:a.files.slice(0,2000),conventions:a.context,knowledge,clarifications:job.clarifications.filter(q=>q.answer)}).slice(0,this.config.limits.maxContextChars);
   }
   async specify(job:Job):Promise<Specification>{
-    const spec=await this.model.structured(job,'specification',Policy+' You are the specification agent. Define observable acceptance criteria. Checks must use existing allowed package scripts or precise source content assertions; use test scripts for behavior. Preserve all supplied acceptance criteria exactly. Do not invent missing API documentation. Mention absent required information in questions.',JSON.stringify({requirement:job.input.requirement,requiredAcceptance:job.input.acceptance,repository:await this.context(job),allowedScripts:this.config.execution.allowedScripts}),Specification);
+    const spec=await this.model.structured(job,'specification',Policy+' You are the specification agent. Define observable acceptance criteria. Checks must use existing allowed package scripts or precise source content assertions; use test scripts for behavior. Preserve all supplied acceptance criteria exactly. Do not invent missing API documentation. Judgement: put a question in questions ONLY when the requirement is genuinely ambiguous AND a wrong guess would be costly to redo (e.g. conflicting rules, unknown business policy, missing data model). For everything else (types, edge cases, naming, validation details), choose the conventional option that fits the existing code and record it in decisions as "Decided X because Y". Most clear requirements need zero questions.',JSON.stringify({requirement:job.input.requirement,requiredAcceptance:job.input.acceptance,repository:await this.context(job),allowedScripts:this.config.execution.allowedScripts}),Specification,{
+      normalize:raw=>{
+        const r=raw as {criteria?:{checks?:{kind?:string;script?:string}[]}[]};
+        for(const c of Array.isArray(r?.criteria)?r.criteria:[])for(const k of Array.isArray(c.checks)?c.checks:[])if(k.kind==='script'&&typeof k.script==='string')k.script=scriptName(k.script);
+        return r;
+      },
+      validate:s=>{
+        const scripts=job.analysis!.scripts;
+        const bad=s.criteria.flatMap(c=>c.checks.filter(k=>k.kind==='script'&&!scripts[k.script]).map(k=>`${c.id}: "${(k as {script:string}).script}"`));
+        if(bad.length)throw new Error(`Script checks must name an existing package.json script (${Object.keys(scripts).join(', ')}); invalid: ${bad.join('; ')}`);
+      },
+    });
     for(const required of job.input.acceptance){const idx=spec.criteria.findIndex(c=>c.id===required.id);if(idx<0)spec.criteria.push(required);else spec.criteria[idx]=required;}
+    if(spec.decisions.length)await this.store.event(job.id,'spec.decisions',{decisions:spec.decisions});
     return spec;
   }
   async plan(job:Job):Promise<Task[]>{
-    const p=await this.model.structured(job,'planner',Policy+' You are the task planner. Produce a small acyclic task graph with stable IDs and exact editable file paths. Cover every acceptance criterion. Prefer one to five focused tasks. Dependencies refer only to task IDs in this plan. Existing tests and configuration are immutable; if dependencies or test changes are required, the controller will seek clarification.',JSON.stringify({specification:job.specification,repository:await this.context(job)}),Plan);
-    validateGraph(p.tasks,job.specification!.criteria.map(c=>c.id));
-    for(const t of p.tasks)for(const path of t.files)await safePath(job.worktree!,path,true);
+    const p=await this.model.structured(job,'planner',Policy+' You are the task planner. Produce a small acyclic task graph with stable IDs and exact editable file paths. Cover every acceptance criterion. Prefer one to five focused tasks. Dependencies refer only to task IDs in this plan. Task files must be implementation source only: never list test files, test directories, fixtures, package manifests, lockfiles, CI or tool configuration (a separate agent owns tests; the factory protects these). If dependencies or config changes are required, the controller will seek clarification.',JSON.stringify({specification:job.specification,repository:await this.context(job)}),Plan,{validate:async p=>{
+      p.tasks=await this.sanitize(job,p.tasks);
+      validateGraph(p.tasks,job.specification!.criteria.map(c=>c.id));
+      for(const t of p.tasks)for(const path of t.files)await safePath(job.worktree!,path,true);
+    }});
     return p.tasks.map(t=>({...t,state:'pending',attempts:0}));
   }
+  /**
+   * Models often list tests or manifests as task files, or add a "validate with tests" task.
+   * Protected paths are dropped (logged). A task left with no files is verification-only:
+   * the quality gates already do that, so it is removed, its criteria move to the tasks it
+   * depended on (or to every remaining task), and dependencies on it are rewired.
+   */
+  private async sanitize<T extends {id:string;files:string[];dependsOn:string[];criteriaIds:string[]}>(job:Job,tasks:T[]):Promise<T[]>{
+    let result=[...tasks];
+    for(const t of tasks){
+      const dropped=t.files.filter(f=>isProtected(f));
+      if(!dropped.length)continue;
+      t.files=t.files.filter(f=>!isProtected(f));
+      await this.store.event(job.id,'plan.sanitized',{taskId:t.id,dropped,reason:'protected paths are never assigned to the developer'});
+    }
+    for(const t of tasks.filter(t=>!t.files.length)){
+      result=result.filter(x=>x!==t);
+      const heirs=result.filter(x=>t.dependsOn.includes(x.id));
+      for(const heir of heirs.length?heirs:result)heir.criteriaIds=[...new Set([...heir.criteriaIds,...t.criteriaIds])];
+      for(const x of result)if(x.dependsOn.includes(t.id))x.dependsOn=[...new Set([...x.dependsOn.filter(d=>d!==t.id),...t.dependsOn])];
+      await this.store.event(job.id,'plan.task_removed',{taskId:t.id,criteriaMovedTo:(heirs.length?heirs:result).map(x=>x.id),reason:'verification-only task; quality gates verify independently'});
+    }
+    if(!result.length)throw new Error('Every task touched only protected paths; nothing implementable remains. Plan implementation source files.');
+    return result;
+  }
   async change(job:Job,requirement:string):Promise<void>{
-    const update=await this.model.structured(job,'change-planner',Policy+' Revise the specification and task graph for this change. Preserve unaffected completed tasks. List all directly affected task IDs in invalidateTaskIds; their dependent tasks will also be superseded. Supply replacement/new tasks with entirely new IDs, including replacements for affected dependents. Existing code is retained for incremental repair. Do not reuse IDs. Dependencies may refer to surviving existing tasks or new tasks. Preserve all still-applicable acceptance criteria; add new criteria for the change.',JSON.stringify({change:requirement,specification:job.specification,tasks:job.tasks,repository:await this.context(job)}),ChangePlan);
+    const update=await this.model.structured(job,'change-planner',Policy+' Revise the specification and task graph for this change. Preserve unaffected completed tasks. List all directly affected task IDs in invalidateTaskIds; their dependent tasks will also be superseded. Supply replacement/new tasks with entirely new IDs, including replacements for affected dependents. The tasks array contains ONLY new tasks (never repeat existing tasks; they are kept automatically). Every acceptance criterion that no surviving task covers must be covered by a new task. Existing code is retained for incremental repair. Do not reuse IDs. Dependencies may refer to surviving existing tasks or new tasks. Preserve all still-applicable acceptance criteria; add new criteria for the change.',JSON.stringify({change:requirement,specification:job.specification,tasks:job.tasks,repository:await this.context(job)}),ChangePlan,{
+      normalize:raw=>{
+        // Models copy existing tasks (with runtime fields) into the new-task list; existing tasks are kept anyway.
+        const r=raw as {tasks?:Record<string,unknown>[];invalidateTaskIds?:unknown;specification?:{criteria?:{id:string}[];decisions?:string[]}};
+        if(r&&Array.isArray(r.tasks))r.tasks=r.tasks.filter(t=>!job.tasks.some(old=>old.id===t.id)).map(({state:_s,attempts:_a,commit:_c,error:_e,...t})=>t);
+        // Requirements accumulate: a change request adds to the spec, it never silently drops earlier criteria.
+        const spec=r?.specification,prev=job.specification!;
+        if(spec&&Array.isArray(spec.criteria)){
+          const missing=prev.criteria.filter(c=>!spec.criteria!.some(n=>n.id===c.id));
+          if(missing.length){spec.criteria=[...missing,...spec.criteria];void this.store.event(job.id,'change.criteria_kept',{criteria:missing.map(c=>c.id)});}
+          spec.decisions=[...new Set([...prev.decisions,...(Array.isArray(spec.decisions)?spec.decisions:[])])];
+        }
+        // Completed work is only invalidated when one of its own criteria actually changed.
+        if(r&&Array.isArray(r.invalidateTaskIds)&&spec&&Array.isArray(spec.criteria)){
+          const changed=(id:string)=>JSON.stringify(spec.criteria!.find(c=>c.id===id))!==JSON.stringify(prev.criteria.find(c=>c.id===id));
+          const kept=(r.invalidateTaskIds as string[]).filter(id=>{const t=job.tasks.find(x=>x.id===id);return t&&t.state==='completed'&&!t.criteriaIds.some(changed);});
+          if(kept.length){r.invalidateTaskIds=(r.invalidateTaskIds as string[]).filter(id=>!kept.includes(id));void this.store.event(job.id,'change.completed_work_kept',{tasks:kept,reason:'their acceptance criteria are unchanged'});}
+        }
+        return r;
+      },
+      validate:async u=>{
+        u.tasks=await this.sanitize(job,u.tasks);
+        for(const t of u.tasks)for(const path of t.files)await safePath(job.worktree!,path,true);
+        applyChange(job.tasks,u); // dry run: graph, coverage and ID rules
+      },
+    });
     for(const required of job.input.acceptance){const found=update.specification.criteria.find(c=>c.id===required.id);if(JSON.stringify(found)!==JSON.stringify(required))throw new Error(`Change attempted to remove or weaken supplied criterion ${required.id}`);}
+    await this.sanitize(job,update.tasks);
     for(const t of update.tasks)for(const path of t.files)await safePath(job.worktree!,path,true);
     const tasks=applyChange(job.tasks,update);job.tasks=tasks;job.specification=update.specification;job.revision++;job.gates=[];
     await this.store.artifact(job.id,`specification-r${job.revision}.json`,job.specification);
@@ -56,8 +121,10 @@ export class Agents {
     if(step.tool==='finish')return step.summary;
     if(step.tool==='clarify')throw new ClarificationNeeded(step.question);
     if(step.tool==='check'){
-      if(!job.analysis!.scripts[step.script])throw new Error('Unknown repository script');
-      const r=await this.executor.script(root,job.analysis!.packageManager,step.script);
+      // Models often send a full command ("npm run build"); accept it when it names a package script.
+      const script=scriptName(step.script);
+      if(!job.analysis!.scripts[script])throw new Error(`Unknown repository script "${step.script}". check takes a package.json script name; available: ${Object.keys(job.analysis!.scripts).join(', ')}`);
+      const r=await this.executor.script(root,job.analysis!.packageManager,script);
       await this.store.event(job.id,'tool.check',{taskId:task.id,script:step.script,...r});
       return JSON.stringify(r);
     }
@@ -93,13 +160,23 @@ export class Agents {
     const deadline=Math.min(job.deadline??Infinity,Date.now()+this.config.limits.taskMs);
     const history:{action:Step;result:string}[]=[];
     const context=await this.context(job);
+    let autoAnswers=0;
     for(let step=0;step<this.config.limits.maxToolSteps;step++){
       if(Date.now()>=deadline)throw new Error('Task timeout exceeded');
       if(job.pauseRequested)throw new ClarificationNeeded('Pause requested; resume when ready.');
-      const action=await this.model.structured(job,'developer',Policy+' You are the developer. Return one tool action per response. Read before editing existing files. Work only on assigned paths. Use replace for precise edits to save tokens. Verify your change using available scripts. Finish only when implementation is complete. Tool finish is not a quality-gate approval.',JSON.stringify({task,specification:job.specification,repository:context,recentTools:history.slice(-6),priorError:task.error??null}),Step);
+      const action=await this.model.structured(job,'developer',Policy+' You are the developer. Return exactly one JSON tool action per response, using one of these shapes: {"tool":"read","path":"src/a.ts"} | {"tool":"search","query":"text"} | {"tool":"write","path":"src/a.ts","content":"..."} | {"tool":"replace","path":"src/a.ts","oldText":"exact old","newText":"new"} | {"tool":"delete","path":"src/a.ts"} | {"tool":"check","script":"test"} | {"tool":"finish","summary":"what changed"} | {"tool":"clarify","question":"..."}. No other tool names or keys exist. Read before editing existing files. Work only on assigned paths. Use replace for precise edits to save tokens. Existing tests are read-only and need not cover your new code: a separate test agent owns tests, and you must never try to edit them. Never remove or rename existing exports, functions or behaviour that other code or tests use. If a check fails, fix your source code. Once your change is in place and the build and test checks pass, call finish immediately. Use clarify only when the requirement itself is ambiguous. Verify your change with the check tool, passing a package.json script name such as "test" or "build" (not a shell command). Finish only when implementation is complete. Tool finish is not a quality-gate approval.',JSON.stringify({task,specification:job.specification,repository:context,recentTools:history.slice(-6),priorError:task.error??null}),Step);
       if(Date.now()>=deadline)throw new Error('Task timeout exceeded');
       await this.store.event(job.id,'tool.request',{taskId:task.id,step,tool:action.tool,...('path'in action?{path:action.path}:{}),...('script'in action?{script:action.script}:{})});
       try{
+        if(action.tool==='write'&&existsSync(join(job.worktree!,action.path))&&!history.some(h=>h.action.tool==='read'&&'path'in h.action&&h.action.path===action.path))
+          throw new Error(`${action.path} already exists and you have not read it. Read it first, then use replace for edits; write replaces the whole file and would delete existing code.`);
+        if(action.tool==='clarify'&&autoAnswers<2&&/\btests?\b|test file|spec file/i.test(action.question)){
+          // Questions about editing tests are answered by fixed policy rather than pausing for a human.
+          autoAnswers++;
+          const answer='Decided by factory policy: existing tests are read-only and stay exactly as they are; a separate test agent owns tests. Implement the source change only, keep existing exports working, run the build and test checks, then finish.';
+          await this.store.event(job.id,'decision.recorded',{taskId:task.id,question:action.question,answer,by:'policy'});
+          history.push({action,result:answer});continue;
+        }
         const result=await this.executeTool(job,task,action);
         await this.store.event(job.id,'tool.result',{taskId:task.id,step,tool:action.tool,result:action.tool==='read'||action.tool==='search'?{chars:result.length}:result.slice(0,4000)});
         if(action.tool==='finish')return;
