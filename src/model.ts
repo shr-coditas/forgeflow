@@ -162,6 +162,10 @@ function parseJsonLooseInner(text:string):unknown{
     }
     // DeepSeek sometimes answers in its native tool-call markup instead of JSON: take the first invoke.
     const dsml=dsmlAction(text);if(dsml)return dsml;
+    // A write whose content is raw source (unescaped quotes and real line breaks) inside the JSON string:
+    // content is the last field, so take everything up to the closing quote and brace verbatim.
+    const raw=/^\s*\{\s*"tool"\s*:\s*"write"\s*,\s*"path"\s*:\s*"([^"\n]+)"\s*,\s*"content"\s*:\s*"([\s\S]*)"\s*\}\s*$/.exec(text);
+    if(raw&&raw[2]!.includes('\n'))return {tool:'write',path:raw[1],content:raw[2]};
     throw first;
   }
 }
