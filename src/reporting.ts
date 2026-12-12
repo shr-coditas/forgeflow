@@ -1,0 +1,96 @@
+import { existsSync } from 'node:fs';
+import { join } from 'node:path';
+import { randomUUID } from 'node:crypto';
+import type { Config } from './config.js';
+import type { Job } from './types.js';
+import { Store } from './store.js';
+import { atomicJson, errorText, now, readJson, redact } from './util.js';
+
+interface Report { id:string; endpoint:string; body:unknown; attempts:number; createdAt:string; error?:string; }
+export function renderTemplate(value:unknown,context:Record<string,unknown>):unknown {
+  if(typeof value==='string'){
+    const exact=/^\$\{([\w.]+)\}$/.exec(value);
+    const lookup=(key:string):unknown=>key.split('.').reduce<unknown>((v,k)=>v&&typeof v==='object'?(v as Record<string,unknown>)[k]:undefined,context);
+    if(exact){const result=lookup(exact[1]!);if(result===undefined) throw new Error(`Unknown report template field ${exact[1]}`);return result;}
+    return value.replace(/\$\{([\w.]+)\}/g,(_,key:string)=>{const result=lookup(key);if(result===undefined) throw new Error(`Unknown report template field ${key}`);return String(result);});
+  }
+  if(Array.isArray(value)) return value.map(v=>renderTemplate(v,context));
+  if(value&&typeof value==='object') return Object.fromEntries(Object.entries(value).map(([k,v])=>[k,renderTemplate(v,context)]));
+  return value;
+}
+export class Reporter {
+  private queue:Promise<unknown>=Promise.resolve();
+  constructor(readonly config:Config,readonly store:Store){}
+  buildPayload(job:Job):Record<string,unknown> {
+    if(job.status==='done'&&(!job.integratedCommit||!job.gates.length||job.gates.some(g=>!g.passed)||!job.gates.some(g=>g.name==='independent-review'))) throw new Error('Cannot report done without verified integration');
+    const active=job.tasks.filter(t=>t.state!=='superseded');
+    const unknownCalls=job.usage.filter(u=>u.total===null).length+Math.max(0,job.modelCalls-job.usage.length);
+    const payload={
+      schemaVersion:1,teamId:this.config.reporting.teamId,jobId:job.id,
+      status:this.config.reporting.statuses[job.status],phase:job.phase,timestamp:now(),revision:job.revision,
+      tasks:{total:active.length,completed:active.filter(t=>t.state==='completed').length,failed:active.filter(t=>t.state==='failed').length,running:active.filter(t=>t.state==='running').map(t=>t.id)},
+      commits:job.commits,integratedCommit:job.integratedCommit??null,
+      gates:job.gates,tests:{passed:job.gates.filter(g=>g.name.startsWith('test')&&g.passed).length,failed:job.gates.filter(g=>g.name.startsWith('test')&&!g.passed).length},
+      tokens:{input:job.usage.reduce((n,u)=>n+(u.input??0),0),output:job.usage.reduce((n,u)=>n+(u.output??0),0),total:job.usage.reduce((n,u)=>n+(u.total??0),0),unknownCalls,complete:unknownCalls===0},
+      modelCalls:job.modelCalls,elapsedMs:job.startedAt?Date.parse(job.endedAt??now())-Date.parse(job.startedAt):0,
+      humanInterventions:job.humanInterventions,questions:job.clarifications.filter(q=>!q.answer).map(q=>q.question),error:job.error??null,
+    };
+    return (this.config.reporting.bodyTemplate?renderTemplate(this.config.reporting.bodyTemplate,payload):payload) as Record<string,unknown>;
+  }
+  private async serialized<T>(action:()=>Promise<T>):Promise<T> {
+    const next=this.queue.then(action,action);this.queue=next.catch(()=>{});return next;
+  }
+  private outboxPath(job:Job):string{return join(this.store.jobDir(job.id),'outbox.json');}
+  private async outbox(job:Job):Promise<Report[]>{const p=this.outboxPath(job);return existsSync(p)?readJson<Report[]>(p):[];}
+  async heartbeat(job:Job):Promise<void> {
+    await this.serialized(async()=>{
+      const body=this.buildPayload(job);
+      await this.store.artifact(job.id,'heartbeat.json',body);
+      if(!this.config.reporting.endpoint){await this.store.event(job.id,'heartbeat.local',{status:job.status});return;}
+      const outbox=await this.outbox(job);
+      outbox.push({id:randomUUID(),endpoint:this.config.reporting.endpoint,body,attempts:0,createdAt:now()});
+      await atomicJson(this.outboxPath(job),outbox);
+      await this.flushUnlocked(job);
+    });
+  }
+  async question(job:Job,questions:string[]):Promise<void>{
+    await this.store.event(job.id,'organizer.question',{channel:'HTTP question endpoint; local control API/dashboard',questions});
+    const endpoint=this.config.reporting.questionEndpoint;
+    if(!endpoint) return;
+    await this.serialized(async()=>{
+      const outbox=await this.outbox(job);
+      outbox.push({id:randomUUID(),endpoint,body:{type:'clarification',teamId:this.config.reporting.teamId,jobId:job.id,questions,timestamp:now()},attempts:0,createdAt:now()});
+      await atomicJson(this.outboxPath(job),outbox);await this.flushUnlocked(job);
+    });
+  }
+  async flush(job:Job):Promise<void>{await this.serialized(()=>this.flushUnlocked(job));}
+  private async flushUnlocked(job:Job):Promise<void>{
+    const outbox=await this.outbox(job);
+    const pending:Report[]=[];
+    for(const report of outbox){
+      if(report.attempts>this.config.limits.retries){pending.push(report);continue;}
+      report.attempts++;
+      // Persist before sending: a crash may resend the same stable idempotency key.
+      await atomicJson(this.outboxPath(job),[...pending,report,...outbox.slice(outbox.indexOf(report)+1)]);
+      try{
+        const headers:Record<string,string>={'Content-Type':'application/json','Idempotency-Key':report.id};
+        const key=process.env[this.config.reporting.keyEnv];if(key)headers.Authorization=`Bearer ${key}`;
+        const response=await fetch(report.endpoint,{method:'POST',headers,body:redact(JSON.stringify(report.body),this.store.secrets),signal:AbortSignal.timeout(this.config.reporting.timeoutMs)});
+        await response.body?.cancel();
+        if(!response.ok)throw new Error(`Reporting HTTP ${response.status}`);
+        job.reporting.sent++;job.reporting.lastSuccess=now();delete job.reporting.lastError;
+        await this.store.event(job.id,'heartbeat.sent',{reportId:report.id,attempt:report.attempts});
+      }catch(error){
+        report.error=redact(errorText(error),this.store.secrets);pending.push(report);
+        job.reporting.failed++;job.reporting.lastError=report.error;
+        await this.store.event(job.id,'heartbeat.failed',{reportId:report.id,attempt:report.attempts,error:report.error});
+      }
+    }
+    await atomicJson(this.outboxPath(job),pending);await this.store.save(job);
+  }
+  start(job:Job):()=>void{
+    const beat=()=>{void this.heartbeat(job).catch(error=>this.store.event(job.id,'heartbeat.error',{error:errorText(error)}));};
+    beat();const timer=setInterval(beat,this.config.reporting.intervalMs);timer.unref();
+    return ()=>clearInterval(timer);
+  }
+}

@@ -1,0 +1,10 @@
+node_modules/
+dist/
+.factory/
+demo-output/
+.env
+.env.*
+!.env.example
+*.log
+factory.config.json
+job.local.json

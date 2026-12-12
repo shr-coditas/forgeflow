@@ -1,0 +1,95 @@
+import { z } from 'zod';
+import type { Config } from './config.js';
+import type { Job, Usage } from './types.js';
+import { Store } from './store.js';
+import { errorText, hash, now } from './util.js';
+
+export interface Message { role:'system'|'user'|'assistant'; content:string; }
+function count(value:unknown):number|null { return typeof value==='number'&&Number.isSafeInteger(value)&&value>=0?value:null; }
+export function normalizeUsage(protocol:'openai-chat'|'ollama-chat',response:Record<string,unknown>):Usage {
+  if(protocol==='ollama-chat'){
+    const input=count(response.prompt_eval_count),output=count(response.eval_count);
+    return {input,output,total:input===null||output===null?null:input+output};
+  }
+  const usage=(response.usage&&typeof response.usage==='object'?response.usage:{}) as Record<string,unknown>;
+  const input=count(usage.prompt_tokens), output=count(usage.completion_tokens), total=count(usage.total_tokens);
+  return {input,output,total:total??(input===null||output===null?null:input+output)};
+}
+export class ModelClient {
+  constructor(readonly config:Config,readonly store:Store){}
+  async request(job:Job,role:string,messages:Message[],schema?:Record<string,unknown>,toolProbe=false):Promise<{content:string;toolCalls:unknown;usage:Usage}> {
+    const c=this.config.model;
+    const model=role==='review'?c.reviewerModel??c.model:c.model;
+    if(!c.approvedOpenWeightModels.includes(model)) throw new Error('Runtime model is not explicitly approved as open-weight');
+    if(job.modelCalls>=this.config.limits.maxModelCalls) throw new Error('Model call budget exhausted');
+    const used=job.usage.reduce((n,u)=>n+(u.total??0),0);
+    if(used>=this.config.limits.maxTokens) throw new Error('Token budget exhausted');
+    if(job.deadline&&Date.now()>=job.deadline) throw new Error('Job deadline exceeded');
+    const key=process.env[c.keyEnv];
+    if(c.auth!=='none'&&!key) throw new Error(`Missing model credential in ${c.keyEnv}`);
+    const headers:Record<string,string>={'Content-Type':'application/json'};
+    if(c.auth==='bearer') headers.Authorization=`Bearer ${key}`;
+    if(c.auth==='header') headers[c.authHeader]=key!;
+    const maxTokens=Math.min(c.maxOutputTokens,this.config.limits.maxTokens-used);
+    const body:Record<string,unknown>={model,messages,stream:false};
+    if(c.protocol==='openai-chat'){
+      body.max_tokens=maxTokens; body.temperature=0;
+      if(c.structuredOutput==='json-object') body.response_format={type:'json_object'};
+      if(c.structuredOutput==='json-schema'&&schema) body.response_format={type:'json_schema',json_schema:{name:'factory_response',strict:true,schema}};
+    }else{
+      body.options={temperature:0,num_predict:maxTokens};
+      if(c.structuredOutput==='json-object') body.format='json';
+      if(c.structuredOutput==='json-schema'&&schema) body.format=schema;
+    }
+    if(toolProbe) body.tools=[{type:'function',function:{name:'probe_echo',description:'Return the probe marker',parameters:{type:'object',properties:{marker:{type:'string'}},required:['marker'],additionalProperties:false}}}];
+    job.modelCalls++; await this.store.save(job);
+    const start=Date.now();
+    await this.store.event(job.id,'model.request',{role,model,call:job.modelCalls,promptHash:hash(JSON.stringify(messages)),promptChars:JSON.stringify(messages).length});
+    const timeout=Math.min(c.timeoutMs,Math.max(1,(job.deadline??Infinity)-Date.now()));
+    const response=await fetch(c.endpoint,{method:'POST',headers,body:JSON.stringify(body),signal:AbortSignal.timeout(timeout)});
+    if(!response.ok) throw new Error(`Model HTTP ${response.status}: ${(await response.text()).slice(0,1000)}`);
+    const raw=await response.text();
+    if(raw.length>this.config.limits.maxOutputBytes*4) throw new Error('Model response exceeds size limit');
+    const data=JSON.parse(raw) as Record<string,unknown>;
+    const usage=normalizeUsage(c.protocol,data);
+    job.usage.push({...usage,role,model,at:now(),durationMs:Date.now()-start}); await this.store.save(job);
+    await this.store.event(job.id,'model.response',{role,model,usage,durationMs:Date.now()-start});
+    if(c.requireUsage&&usage.total===null) throw new Error('Provider did not report token usage; configure supported accounting before running');
+    if(job.usage.reduce((n,u)=>n+(u.total??0),0)>this.config.limits.maxTokens) throw new Error('Provider response exhausted token budget');
+    const message=c.protocol==='openai-chat'
+      ? z.object({choices:z.array(z.object({message:z.object({content:z.string().nullable().optional(),tool_calls:z.unknown().optional()}).passthrough()})).min(1)}).parse(data).choices[0]!.message
+      : z.object({message:z.object({content:z.string().optional(),tool_calls:z.unknown().optional()}).passthrough()}).parse(data).message;
+    return {content:message.content??'',toolCalls:message.tool_calls,usage};
+  }
+  async structured<T>(job:Job,role:string,system:string,user:string,schema:z.ZodType<T>):Promise<T> {
+    const jsonSchema=z.toJSONSchema(schema) as Record<string,unknown>;
+    const messages:Message[]=[{role:'system',content:system+'\nReturn only one JSON object matching this schema:\n'+JSON.stringify(jsonSchema)},{role:'user',content:user}];
+    let failure='';
+    for(let attempt=0;attempt<=this.config.limits.retries;attempt++){
+      try{
+        const response=await this.request(job,role,messages,jsonSchema);
+        const text=response.content.trim().replace(/^```(?:json)?\s*/,'').replace(/\s*```$/,'');
+        return schema.parse(JSON.parse(text));
+      }catch(error){
+        failure=errorText(error); await this.store.event(job.id,'model.error',{role,attempt,error:failure});
+        if(/budget|deadline|credential|not explicitly approved|did not report token|HTTP (401|403|404)/i.test(failure)) throw error;
+        if(attempt<this.config.limits.retries) messages.push({role:'user',content:`Previous response failed validation: ${failure.slice(0,1500)}. Correct it. Return valid JSON.`});
+      }
+    }
+    throw new Error(`Model ${role} failed after at most two retries: ${failure}`);
+  }
+  async probe(job:Job):Promise<Record<string,unknown>> {
+    const schema=z.object({ok:z.literal(true)}).strict();
+    await this.structured(job,'probe','You are testing an API connection.','Return {"ok":true}.',schema);
+    let toolCalling:'not-tested'|'verified'='not-tested';
+    if(this.config.model.nativeTools){
+      const r=await this.request(job,'probe',[{role:'user',content:'Call the probe_echo tool with marker "forgeflow". Do not answer with text.'}],undefined,true);
+      const calls=z.array(z.object({function:z.object({name:z.literal('probe_echo'),arguments:z.union([z.string(),z.record(z.string(),z.unknown())])})})).min(1).parse(r.toolCalls);
+      const args=calls[0]!.function.arguments;
+      z.object({marker:z.literal('forgeflow')}).parse(typeof args==='string'?JSON.parse(args):args);
+      toolCalling='verified';
+    }
+    const report={endpoint:this.config.model.endpoint,protocol:this.config.model.protocol,model:this.config.model.model,authentication:'verified',structuredOutput:this.config.model.structuredOutput,validatedJson:true,toolCalling,runnerProtocol:'validated JSON tool envelopes (native calls not required)',usageReporting:job.usage.at(-1)?.total!==null,checkedAt:now()};
+    await this.store.artifact(job.id,'model-capabilities.json',report); return report;
+  }
+}

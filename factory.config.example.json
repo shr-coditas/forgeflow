@@ -1,0 +1,25 @@
+{
+  "dataDir": ".factory",
+  "host": "127.0.0.1",
+  "port": 4310,
+  "model": {
+    "protocol": "openai-chat",
+    "endpoint": "http://127.0.0.1:8000/v1/chat/completions",
+    "model": "REPLACE_WITH_APPROVED_QWEN_MODEL_ID",
+    "approvedOpenWeightModels": ["REPLACE_WITH_APPROVED_QWEN_MODEL_ID"],
+    "keyEnv": "FACTORY_MODEL_KEY",
+    "auth": "bearer",
+    "structuredOutput": "prompt",
+    "nativeTools": false,
+    "requireUsage": true
+  },
+  "execution": { "mode": "docker", "installDependencies": true },
+  "reporting": {
+    "endpoint": "http://127.0.0.1:4311/heartbeat",
+    "questionEndpoint": "http://127.0.0.1:4311/questions",
+    "intervalMs": 60000,
+    "teamId": "forgeflow",
+    "statuses": { "queued":"queued", "running":"running", "paused":"paused", "failed":"failed", "done":"done" }
+  },
+  "knowledgeFiles": []
+}

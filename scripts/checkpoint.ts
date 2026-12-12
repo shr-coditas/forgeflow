@@ -1,0 +1,12 @@
+import { execFileSync } from 'node:child_process';
+const cwd=process.cwd();
+const git=(...args:string[])=>execFileSync('git',['-c','core.hooksPath=/dev/null',...args],{cwd,encoding:'utf8',stdio:['ignore','pipe','pipe'],windowsHide:true}).trim();
+if(!git('rev-parse','--is-inside-work-tree'))throw new Error('Initialize a repository first');
+git('add','--all');
+const files=git('diff','--cached','--name-only').split('\n');
+if(files.some(f=>/(^|\/)(\.env(?:\.|$)|\.factory\/|factory\.config\.json|node_modules\/)|\.pdf$/i.test(f)))throw new Error('Refusing to commit local secrets, runtime artifacts or input PDFs');
+const diff=git('diff','--cached','--no-ext-diff','--unified=0');
+if(/\b(?:gh[pousr]_[A-Za-z0-9]{25,}|AKIA[A-Z0-9]{16}|sk-[A-Za-z0-9]{30,})\b/.test(diff))throw new Error('Possible credential found in staged changes');
+const message=process.argv.slice(2).join(' ')||'factory: initial independent software factory checkpoint';
+git('-c','user.name=Factory Bot','-c','user.email=factory@localhost','commit','-m',message);
+process.stdout.write(git('rev-parse','HEAD')+'\n');

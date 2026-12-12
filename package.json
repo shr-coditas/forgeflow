@@ -1,0 +1,26 @@
+{
+  "name": "forgeflow",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Independent autonomous software factory with deterministic orchestration",
+  "engines": { "node": ">=22" },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "start": "node dist/cli.js",
+    "dev": "tsx src/cli.ts",
+    "test": "tsx --test test/*.test.ts",
+    "lint": "eslint src test scripts",
+    "check": "npm run build && npm run lint && npm test",
+    "demo": "tsx scripts/demo.ts",
+    "mock:heartbeat": "tsx scripts/mock-heartbeat.ts"
+  },
+  "dependencies": { "zod": "^4.1.0" },
+  "devDependencies": {
+    "typescript": "~5.9.3",
+    "tsx": "^4.20.0",
+    "@types/node": "^22.19.0",
+    "eslint": "^9.39.0",
+    "typescript-eslint": "^8.48.0"
+  }
+}
