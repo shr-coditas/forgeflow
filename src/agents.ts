@@ -77,7 +77,10 @@ export class Agents {
   async plan(job:Job):Promise<Task[]>{
     const p=await this.model.structured(job,'planner',Policy+' You are the task planner. Produce a small acyclic task graph with stable IDs and exact editable file paths. Cover every acceptance criterion. Prefer one to five focused tasks. Dependencies refer only to task IDs in this plan. Task files must be implementation source only: never list test files, test directories, fixtures, existing package manifests, lockfiles, CI or tool configuration (a separate agent owns tests; the factory protects these). Exception (scaffold mode): a NEW project in a directory that does not exist yet (e.g. frontend/) may list its own package.json, tsconfig*.json, vite.config.*, vitest.config.*, eslint config and index.html; dependencies are declared in that new package.json and installed by the factory. If changes to existing dependencies or config are required, the controller will seek clarification. When the feature changes how the project is used or run, include README.md in the files of the final task so documentation stays current. In a pnpm workspace use the real package paths (e.g. apps/api/src/..., apps/web/src/...). Backend tasks before frontend tasks that consume them.',JSON.stringify({specification:job.specification,repository:await this.context(job)}),Plan,{validate:async p=>{
       p.tasks=await this.sanitize(job,p.tasks);
-      validateGraph(p.tasks,job.specification!.criteria.map(c=>c.id));
+      // Criteria verified only by repository scripts (build, test, typecheck) are checked by the quality gates on every
+      // change; no task has to claim them. Every other criterion must belong to a task.
+      const gateOnly=new Set(job.specification!.criteria.filter(c=>c.checks.length>0&&c.checks.every(k=>k.kind==='script')).map(c=>c.id));
+      validateGraph(p.tasks,job.specification!.criteria.map(c=>c.id),gateOnly);
       for(const t of p.tasks)for(const path of t.files)await this.writable(job,path);
     }});
     return p.tasks.map(t=>({...t,state:'pending',attempts:0}));

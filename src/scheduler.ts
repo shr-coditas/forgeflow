@@ -1,6 +1,6 @@
 import type { ChangePlan, PlannedTask, Task } from './types.js';
 
-export function validateGraph(tasks: PlannedTask[], criteriaIds?: string[]): void {
+export function validateGraph(tasks: PlannedTask[], criteriaIds?: string[], optional: ReadonlySet<string> = new Set()): void {
   const byId=new Map(tasks.map(t=>[t.id,t]));
   if (byId.size!==tasks.length) throw new Error('Duplicate task ID');
   const visited=new Set<string>(), visiting=new Set<string>();
@@ -13,7 +13,9 @@ export function validateGraph(tasks: PlannedTask[], criteriaIds?: string[]): voi
     if(criteriaIds && task.criteriaIds.some(c=>!criteriaIds.includes(c))) throw new Error(`Unknown acceptance criterion in ${id}`);
   };
   for(const t of tasks) visit(t.id);
-  if(criteriaIds && criteriaIds.some(c=>!tasks.some(t=>t.criteriaIds.includes(c)))) throw new Error('Plan does not cover all acceptance criteria');
+  const uncovered=criteriaIds?criteriaIds.filter(c=>!optional.has(c)&&!tasks.some(t=>t.criteriaIds.includes(c))):[];
+  // Name the missing criteria so the planner can add them to a task's criteriaIds on retry.
+  if(uncovered.length) throw new Error(`Plan does not cover all acceptance criteria: ${uncovered.join(', ')} are not in any task's criteriaIds. Add each to the criteriaIds of the task that implements or verifies it.`);
 }
 export function nextReadyTask(tasks: Task[]): Task | undefined {
   return tasks.filter(t=>t.state==='pending' && t.dependsOn.every(id=>tasks.some(d=>d.id===id&&d.state==='completed'))).sort((a,b)=>a.id.localeCompare(b.id))[0];

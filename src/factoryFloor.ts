@@ -44,7 +44,8 @@ export function statusFor(job: Job): 'working' | 'blocked' | 'waiting_on_human' 
 /** Counts from runner-specific summaries (cargo, dotnet, Maven Surefire, pytest, go test); undefined when none match. */
 export function toolchainCounts(text: string): { passed: number; failed: number } | undefined {
   const sum = (ms: RegExpMatchArray[], p: (m: RegExpMatchArray) => number, f: (m: RegExpMatchArray) => number) => ({ passed: ms.reduce((n, m) => n + p(m), 0), failed: ms.reduce((n, m) => n + f(m), 0) });
-  const vitest = [...text.matchAll(/^\s*Tests\s+([^\n]*?)\(\d+\)/gm)];
+  // pnpm -r prefixes each line with the package ("apps/web test:      Tests  9 passed (9)"); sum every package.
+  const vitest = [...text.matchAll(/^(?:[^\n]*?\s)?Tests\s+([^\n]*?)\(\d+\)/gm)];
   if (vitest.length) return sum(vitest, m => Number(/(\d+) passed/.exec(m[1]!)?.[1] ?? 0), m => Number(/(\d+) failed/.exec(m[1]!)?.[1] ?? 0));
   const cargo = [...text.matchAll(/test result: \w+\. (\d+) passed; (\d+) failed/g)];
   if (cargo.length) return sum(cargo, m => Number(m[1]), m => Number(m[2]));

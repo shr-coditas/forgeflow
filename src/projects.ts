@@ -149,7 +149,8 @@ export function parseTests(output:string):{failures?:string[];counts:Record<stri
   const summary=[...text.matchAll(/^=*\s*((?:\d+ (?:failed|passed|errors?|skipped|xfailed|xpassed|deselected|warnings?)(?:, )?)+) in [\d.]+s/gm)].at(-1)?.[1];
   if(summary)for(const m of summary.matchAll(/(\d+) (failed|passed|errors?|skipped)/g))counts[m[2]!.replace(/s$/,'').replace('errore','error')]=Number(m[1]);
   else{
-    pick(/Tests\s+(?:(\d+) failed)/g,'failed');pick(/Tests\s+(?:\d+ failed \| )?(\d+) passed/g,'passed');   // vitest
+    const vt=[...text.matchAll(/Tests\s+((?:\d+ \w+ \| )*\d+ \w+) \(\d+\)/g)];                                   // vitest, summed over pnpm -r packages
+    if(vt.length){const n=(re:RegExp)=>vt.reduce((a,m)=>a+Number(re.exec(m[1]!)?.[1]??0),0);counts.failed=n(/(\d+) failed/);counts.passed=n(/(\d+) passed/);}
     pick(/^Tests:\s+(\d+) failed/gm,'failed');pick(/^Tests:.*?(\d+) passed/gm,'passed');                       // jest
     pick(/^# fail (\d+)/gm,'failed');pick(/^# pass (\d+)/gm,'passed');pick(/^ℹ fail (\d+)/gm,'failed');pick(/^ℹ pass (\d+)/gm,'passed'); // node:test
   }
@@ -229,7 +230,13 @@ export async function captureBaseline(job:Job,config:Config,store:Store,executor
   if(head!==job.baseHead||job.commits.length)return {head,capturedAt,entries:{},skipped:'development already started; no baseline (gates require every command to pass)'};
   const entries:Record<string,BaselineEntry>={};
   for(const verb of VERBS){
-    for(const r of await runVerb(executor,config,job,verb)){
+    let results=await runVerb(executor,config,job,verb);
+    // Services may still be warming up right after startup: retry a failing baseline command once before recording it.
+    if(results.some(r=>r.command&&!r.ok)){
+      await store.event(job.id,'baseline.retry',{verb,failing:results.filter(r=>r.command&&!r.ok).map(r=>r.key)});
+      await new Promise(res=>setTimeout(res,10000));results=await runVerb(executor,config,job,verb);
+    }
+    for(const r of results){
       if(!r.command)continue;
       entries[r.key]=baselineEntry(r);
       await store.event(job.id,'baseline.command',{key:r.key,command:r.command,code:r.code,ok:r.ok,ran:r.ran,durationMs:r.durationMs,summary:entries[r.key]!.summary,failures:entries[r.key]!.failures?.length??0});
