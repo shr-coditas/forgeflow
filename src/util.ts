@@ -26,7 +26,7 @@ export function inside(root: string, path: string): boolean {
 export function isSensitive(path: string): boolean {
   return /(^|\/)(\.git|\.env(?:\..*)?|\.npmrc|\.yarnrc(?:\.yml)?|\.aws|\.ssh|\.factory|node_modules)(\/|$)/i.test(path.replaceAll('\\','/')) || /\.(pem|key|p12|pfx)$/i.test(path);
 }
-const ManifestOrConfig = /(^|\/)(package\.json|[^/]*lock[^/]*|tsconfig[^/]*\.json|eslint[^/]*|\.eslintrc[^/]*|vite[^/]*config\.[^/]+|vitest[^/]*|jest[^/]*|AGENTS\.md)$/i;
+const ManifestOrConfig = /(^|\/)(package\.json|[^/]*[.-]lock(?:\.[^/]+)?|[^/]*\.lockb|npm-shrinkwrap\.json|tsconfig[^/]*\.json|eslint[^/]*|\.eslintrc[^/]*|vite[^/]*config\.[^/]+|vitest[^/]*|jest[^/]*|AGENTS\.md)$/i;
 // Manifests, locks and verification config of other ecosystems (Python, Go, Rust, JVM, .NET, Ruby, PHP, Elixir, Dart, C/C++, Swift, task runners).
 const OtherManifestOrConfig = /(^|\/)(requirements[^/]*\.txt|pyproject\.toml|setup\.(py|cfg)|Pipfile|tox\.ini|pytest\.ini|conftest\.py|\.flake8|\.?ruff\.toml|mypy\.ini|\.pylintrc|go\.(mod|sum|work)|Cargo\.toml|\.?rustfmt\.toml|clippy\.toml|\.golangci\.ya?ml|pom\.xml|(build|settings)\.gradle(\.kts)?|gradle\.properties|gradle-wrapper\.[^/]+|gradlew[^/]*|mvnw[^/]*|[^/]+\.(csproj|fsproj|vbproj|sln|sbt|cmake)|Directory\.(Build|Packages)\.(props|targets)|global\.json|nuget\.config|Gemfile|\.rubocop[^/]*\.yml|\.rspec|composer\.json|php(unit|cs)\.xml(\.dist)?|mix\.exs|\.formatter\.exs|pubspec\.yaml|analysis_options\.yaml|CMakeLists\.txt|(GNU)?makefile|justfile|Taskfile\.ya?ml|Package\.(swift|resolved))$/i;
 // Test sources named by convention outside test directories (case-sensitive suffixes: FooTest.java, not Contest.java).
