@@ -4,10 +4,12 @@ An independent TypeScript software factory with deterministic orchestration,
 configurable open-weight models, isolated Git worktrees, enforced verification,
 mid-run change requests, and HTTP progress reporting.
 
-**Development checkpoint:** the core modules compile and lint. Independent
-adversarial tests are included. Full end-to-end validation is in progress; no
-organizer model or reporting service has been connected yet. See
-[CHECKLIST.md](CHECKLIST.md) and [HANDOFF.md](HANDOFF.md) for the current status.
+**Status:** a full job runs end to end on the organizer's open-weight model (`qwen3-coder-next`): spec, plan, development, a mid-run change request, quality gates, an independent review, a fast-forward to `main`, and a `done` report. The pieces are:
+- pnpm workspaces, plus docker compose services (PostgreSQL) and migrations
+- GitHub issue polling, where new issues become change requests
+- a `FACTORY.md` and `factory-logs/` delivery record
+
+**Reveal-day steps:** [INSTRUCTION.md](INSTRUCTION.md). **Status and gaps:** [CHECKLIST.md](CHECKLIST.md) and [HANDOFF.md](HANDOFF.md).
 
 ## Setup
 

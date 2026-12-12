@@ -29,7 +29,7 @@ export function gitAuthArgs(token?:string):string[] {
 
 export class GithubClient implements IssueSource {
   constructor(readonly slug:string,private readonly token:string|undefined,readonly timeoutMs=10000){
-    if(!/^[\w.-]+\/[\w.-]+$/.test(slug)) throw new Error(`Invalid GitHub repository slug: ${slug}`);
+    if(!/^[\w.-]+\/[\w.-]+$/.test(slug)||slug.split('/').some(part=>part==='.'||part==='..')) throw new Error(`Invalid GitHub repository slug: ${slug}`);
   }
   private async request(url:string,init:{method?:string;body?:unknown}={}):Promise<Response> {
     const headers:Record<string,string>={Accept:'application/vnd.github+json','X-GitHub-Api-Version':'2022-11-28','User-Agent':'forgeflow-factory'};

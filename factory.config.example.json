@@ -19,7 +19,9 @@
   },
   "execution": {
     "mode": "host",
-    "installDependencies": true
+    "installDependencies": true,
+    "services": "auto",
+    "passEnv": []
   },
   "reporting": {
     "format": "factory-floor",
@@ -41,5 +43,11 @@
   "limits": {
     "maxTokens": 2000000,
     "maxModelCalls": 400
+  },
+  "github": {
+    "pollIssues": true,
+    "intervalMs": 60000,
+    "tokenEnv": "GITHUB_TOKEN",
+    "commentOnIssues": true
   }
 }
