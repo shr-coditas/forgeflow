@@ -291,7 +291,10 @@ export class Agents {
         const openKey=action.tool==='read'?`${action.path}@${action.offset??0}`:'';
         if((action.tool==='read'||action.tool==='search')&&readsSinceEdit>=READ_BUDGET){
           history.push({action,result:`Read budget used: ${readsSinceEdit} reads without an edit and ${openFiles.size} files are in openFiles. Stop exploring and write the code now: create new files with write (e.g. ${task.files.find(f=>!existsSync(join(job.worktree!,f)))??task.files[0]}) or edit with replace. Reads are allowed again after your next edit.`});
-          await this.store.event(job.id,'tool.read_budget',{taskId:task.id,step,reads:readsSinceEdit});continue;
+          await this.store.event(job.id,'tool.read_budget',{taskId:task.id,step,reads:readsSinceEdit});
+          // A model that ignores three refusals in a row will not recover in this context: retry the task fresh.
+          if(history.slice(-3).length===3&&history.slice(-3).every(h=>h.result.startsWith('Read budget used')))throw new StallError(`Developer stalled: kept reading after the read budget was used, without editing. On retry, write code after at most ${READ_BUDGET} reads`);
+          continue;
         }
         const repeat=openKey&&openFiles.has(openKey)?`You already read ${openKey.replace(/@\d+$/,"")} and it has not changed; it is in openFiles["${openKey}"]. Do not read it again: act now with replace (exact oldText from that content), write, check or finish.`:repeatedRead(history,action);
         if(repeat){history.push({action,result:repeat});await this.store.event(job.id,'tool.repeat_blocked',{taskId:task.id,step,path:'path'in action?action.path:undefined});
