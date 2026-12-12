@@ -76,7 +76,7 @@ export class ModelClient {
       try{
         const response=await this.request(job,role,messages,jsonSchema);
         const text=lastText=response.content.trim().replace(/^```(?:json)?\s*/,'').replace(/\s*```$/,'');
-        let raw=JSON.parse(text) as unknown;
+        let raw=parseJsonLoose(text);
         if(raw&&typeof raw==='object'&&!Array.isArray(raw))delete (raw as Record<string,unknown>).$schema;
         if(opts.normalize)raw=opts.normalize(raw);
         const value=schema.parse(raw);
@@ -105,5 +105,20 @@ export class ModelClient {
     }
     const report={endpoint:this.config.model.endpoint,protocol:this.config.model.protocol,model:this.config.model.model,authentication:'verified',structuredOutput:this.config.model.structuredOutput,validatedJson:true,toolCalling,runnerProtocol:'validated JSON tool envelopes (native calls not required)',usageReporting:job.usage.at(-1)?.total!==null,checkedAt:now()};
     await this.store.artifact(job.id,'model-capabilities.json',report); return report;
+  }
+}
+
+/** Parse a JSON object, tolerating prose or code fences around it (common with open-weight models). */
+export function parseJsonLoose(text:string):unknown{
+  try{return JSON.parse(text);}catch(first){
+    for(let start=text.indexOf('{');start>=0;start=text.indexOf('{',start+1)){
+      let depth=0,inString=false,escaped=false;
+      for(let i=start;i<text.length;i++){
+        const ch=text[i];
+        if(inString){if(escaped)escaped=false;else if(ch==='\\')escaped=true;else if(ch==='"')inString=false;continue;}
+        if(ch==='"')inString=true;else if(ch==='{')depth++;else if(ch==='}'&&--depth===0){try{return JSON.parse(text.slice(start,i+1));}catch{break;}}
+      }
+    }
+    throw first;
   }
 }

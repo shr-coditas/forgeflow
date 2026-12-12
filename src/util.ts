@@ -26,11 +26,28 @@ export function inside(root: string, path: string): boolean {
 export function isSensitive(path: string): boolean {
   return /(^|\/)(\.git|\.env(?:\..*)?|\.npmrc|\.yarnrc(?:\.yml)?|\.aws|\.ssh|\.factory|node_modules)(\/|$)/i.test(path.replaceAll('\\','/')) || /\.(pem|key|p12|pfx)$/i.test(path);
 }
+const ManifestOrConfig = /(^|\/)(package\.json|[^/]*lock[^/]*|tsconfig[^/]*\.json|eslint[^/]*|\.eslintrc[^/]*|vite[^/]*config\.[^/]+|vitest[^/]*|jest[^/]*|AGENTS\.md)$/i;
 export function isProtected(path: string): boolean {
   const p = path.replaceAll('\\','/');
   return isSensitive(p) || /(^|\/)(__tests__|tests?|specs?|fixtures?|\.github|coverage)(\/|$)/i.test(p)
     || /(^|\/)([^/]+\.)?(test|spec)\.[^/]+$/i.test(p)
-    || /(^|\/)(package\.json|[^/]*lock[^/]*|tsconfig[^/]*\.json|eslint[^/]*|\.eslintrc[^/]*|vite[^/]*config\.[^/]+|vitest[^/]*|jest[^/]*|AGENTS\.md)$/i.test(p);
+    || ManifestOrConfig.test(p);
+}
+/** A JS/TS test source file (*.test.*, *.spec.*, or under test/tests/__tests__); never a manifest, lockfile, config, fixture or CI file. */
+export function isTestPath(path: string): boolean {
+  const p = path.replaceAll('\\','/');
+  if (isSensitive(p) || ManifestOrConfig.test(p) || /(^|\/)(fixtures?|\.github|coverage)(\/|$)/i.test(p) || !/\.[cm]?[jt]sx?$/i.test(p)) return false;
+  return /(^|\/)(__tests__|tests?)\//i.test(p) || /(^|\/)[^/]+\.(test|spec)\.[^/]+$/i.test(p);
+}
+/**
+ * Write target for the test author: a test file that did not exist at baseline (case-insensitive),
+ * with every safePath guard except the test-path write protection (traversal, aliases, symlinks, sensitive).
+ */
+export async function safeNewTestPath(root: string, path: string, baseline: readonly string[]): Promise<string> {
+  if (!isTestPath(path)) throw new Error(`Not a new test file path (*.test.*, *.spec.* or under test/, tests/, __tests__/; no configs or fixtures): ${path}`);
+  const lower = path.toLowerCase();
+  if (baseline.some(b => b.toLowerCase() === lower)) throw new Error(`Existing test files are read-only: ${path}`);
+  return safePath(root, path);
 }
 export async function safePath(root: string, path: string, write = false): Promise<string> {
   if (!path || path.includes('\0') || path.includes(':') || path.includes('\\') || isAbsolute(path) || path.split('/').some(p=>p==='..'||p==='.'||p==='')) throw new Error('Unsafe relative path');

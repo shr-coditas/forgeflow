@@ -24,7 +24,7 @@ const sh = (...args: string[]) => execFileSync('git', ['-c', 'core.autocrlf=fals
 // 1. Fixture target repository with an existing passing test.
 await mkdir(join(repo, 'src'), { recursive: true });
 await mkdir(join(repo, 'test'), { recursive: true });
-await writeFile(join(repo, 'package.json'), JSON.stringify({ name: 'calc', private: true, type: 'module', scripts: { build: 'node --check src/math.mjs', test: 'node --test test/math.test.mjs' } }, null, 2) + '\n');
+await writeFile(join(repo, 'package.json'), JSON.stringify({ name: 'calc', private: true, type: 'module', scripts: { build: 'node --check src/math.mjs', test: 'node --test' } }, null, 2) + '\n');
 await writeFile(join(repo, 'src/math.mjs'), 'export const sum = (a, b) => a + b;\n');
 await writeFile(join(repo, 'test/math.test.mjs'), "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { sum } from '../src/math.mjs';\ntest('sum', () => assert.equal(sum(2, 3), 5));\n");
 execFileSync('git', ['init', '-q', '-b', 'main'], { cwd: repo });
@@ -72,6 +72,15 @@ function reply(system: string, user: string): unknown {
     if (!done.includes('write')) return { tool: 'write', path: 'src/math.mjs', content: MATH(u.task.id !== 'T1') };
     if (!done.includes('check')) return { tool: 'check', script: 'test' };
     return { tool: 'finish', summary: `Implemented ${u.task.id}` };
+  }
+  if (system.includes('You are the test author')) {
+    // Adds a NEW test file for the criteria; existing test/math.test.mjs stays untouched.
+    const u = JSON.parse(user) as { specification: { criteria: { id: string }[] }; recentTools: { action: { tool: string } }[] };
+    const done = u.recentTools.map(t => t.action.tool), subtract = u.specification.criteria.some(c => c.id === 'AC-2');
+    if (!done.includes('read')) return { tool: 'read', path: 'test/math.test.mjs' };
+    if (!done.includes('write')) return { tool: 'write', path: 'test/math-criteria.test.mjs', content: "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport * as math from '../src/math.mjs';\ntest('AC-1 multiply', () => { assert.equal(math.multiply(3, 4), 12); assert.equal(math.multiply(-2, 5), -10); });\n" + (subtract ? "test('AC-2 subtract', () => { assert.equal(math.subtract(7, 10), -3); });\n" : '') };
+    if (!done.includes('check')) return { tool: 'check', script: 'test' };
+    return { tool: 'finish', summary: 'Added test/math-criteria.test.mjs covering the acceptance criteria; all pass.' };
   }
   if (system.includes('independent reviewer')) return { approved: true, summary: 'Diff adds pure exports; tests pass; no security concerns.', findings: [] };
   throw new Error(`Unscripted role: ${system.slice(0, 120)}`);
@@ -132,6 +141,7 @@ const checks: [string, boolean][] = [
 ];
 console.log('\n================ FORGEFLOW END-TO-END DEMO ================');
 console.log(`job ${final.id} in ${((Date.now() - started) / 1000).toFixed(1)}s, model calls ${final.modelCalls}, tokens ${final.usage.reduce((n, u) => n + (u.total ?? 0), 0)}`);
+console.log(`test author files on main: ${(final.testFiles ?? []).filter(f => existsSync(join(repo, f))).join(', ') || 'none'}`);
 console.log('calls by role:', JSON.stringify(roleCalls));
 console.log('git log on main:\n  ' + log.split('\n').join('\n  '));
 console.log(`reported events: ${events.map(e => `${String(e.type)}:${String(e.stage ?? '')}/${String(e.status ?? '')}`).join(' ')}`);

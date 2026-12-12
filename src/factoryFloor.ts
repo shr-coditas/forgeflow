@@ -10,7 +10,7 @@ const PHASE_STAGE: Record<string, Stage> = {
   'queued': 'probe', 'model-probe': 'probe', 'probe-complete': 'probe',
   'repository-analysis': 'analyze', 'dependencies': 'analyze', 'services': 'analyze', 'delivery-record': 'ship',
   'specification': 'spec', 'planning': 'plan', 'change-planning': 'plan',
-  'development': 'implement', 'independent-review': 'review', 'quality-gates': 'verify',
+  'development': 'implement', 'test-authoring': 'implement', 'independent-review': 'review', 'quality-gates': 'verify',
   'integrating': 'ship', 'complete': 'ship',
 };
 
@@ -20,7 +20,7 @@ const PHASE_TEXT: Record<string, string> = {
   'dependencies': 'Installing dependencies', 'services': 'Starting database services and running migrations',
   'delivery-record': 'Writing FACTORY.md and factory-logs', 'specification': 'Writing specification and acceptance criteria',
   'planning': 'Breaking the specification into tasks', 'change-planning': 'Applying a change request to the plan',
-  'development': 'Implementing tasks', 'independent-review': 'Independent reviewer checking the diff',
+  'development': 'Implementing tasks', 'test-authoring': 'Independent test author adding new tests', 'independent-review': 'Independent reviewer checking the diff',
   'quality-gates': 'Running build, tests, lint and acceptance checks', 'integrating': 'Integrating verified changes',
   'complete': 'Finished', 'awaiting-input': 'Waiting for a human answer', 'recovery': 'Recovering after restart',
   'failed': 'Stopped on an error',

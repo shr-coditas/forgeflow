@@ -7,7 +7,7 @@ import type { Job, RepoAnalysis } from './types.js';
 import { Store } from './store.js';
 import { runCommand, Executor } from './process.js';
 import { gitAuthArgs, resolveGithubToken } from './github.js';
-import { atomicJson, hash, isProtected, isSensitive, readJson, safePath } from './util.js';
+import { atomicJson, hash, isProtected, isSensitive, isTestPath, readJson, safePath } from './util.js';
 import { envFilePath, findComposeFile, parseWorkspaceGlobs, workspacePackageManifests } from './workspace.js';
 
 const Manifest=z.object({name:z.string().optional(),scripts:z.record(z.string(),z.string()).default({}),dependencies:z.record(z.string(),z.string()).default({}),devDependencies:z.record(z.string(),z.string()).default({}),packageManager:z.string().optional(),workspaces:z.union([z.array(z.string()),z.object({packages:z.array(z.string()).default([])}).passthrough()]).optional().catch(undefined)}).passthrough();
@@ -109,7 +109,9 @@ export async function protectedIntegrity(job:Job):Promise<string[]> {
   }
   const changed=(await git(job.worktree!,'diff','--name-only',job.baseHead!)).split('\n').filter(Boolean);
   const untracked=(await git(job.worktree!,'ls-files','--others','--exclude-standard')).split('\n').filter(Boolean);
-  for(const path of [...changed,...untracked]) if(isProtected(path)&&!job.analysis!.protectedHashes[path]) issues.push(`Protected file added: ${path}`);
+  // New test files from the test author are allowed; manifests/lockfiles/configs never are, even if listed.
+  const authored=new Set((job.testFiles??[]).filter(isTestPath));
+  for(const path of [...changed,...untracked]) if(isProtected(path)&&!job.analysis!.protectedHashes[path]&&!authored.has(path)) issues.push(`Protected file added: ${path}`);
   return issues;
 }
 export async function commitTask(job:Job,taskId:string,store:Store):Promise<string|undefined> {

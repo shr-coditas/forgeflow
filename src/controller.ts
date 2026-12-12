@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
+import { rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { Config } from './config.js';
 import { JobInput, type Job, type Task } from './types.js';
@@ -14,7 +15,7 @@ import { nextReadyTask } from './scheduler.js';
 import { loadUiKnowledge, startServices } from './workspace.js';
 import { deliveryOnlyChange, writeDelivery } from './delivery.js';
 import { GithubClient, IssueWatcher, gitAuthArgs, issueRequirement, parseRepoSlug, resolveGithubToken, type GithubIssue } from './github.js';
-import { errorText, now, redact } from './util.js';
+import { errorText, now, redact, safePath } from './util.js';
 
 export class Controller {
   readonly store:Store;readonly model:ModelClient;readonly executor:Executor;readonly agents:Agents;readonly gates:QualityGates;readonly reporter:Reporter;
@@ -84,11 +85,39 @@ export class Controller {
       if(questions.length)throw new ClarificationNeeded(questions.join('\n'));
     }
   }
-  private repair(job:Job,evidence:string):Task{
+  private async repair(job:Job,evidence:string):Promise<void>{
     job.repairAttempts=(job.repairAttempts??0)+1;
-    if(job.repairAttempts>this.config.limits.retries)throw new Error('Quality repair retries exhausted; no changes integrated');
-    const task:Task={id:`repair-r${job.revision}-${job.repairAttempts}`,title:'Repair verification failures',instructions:`Repair implementation using the following independent evidence. Tests and validation configuration remain immutable.\n${evidence.slice(0,12000)}`,dependsOn:job.tasks.filter(t=>t.state==='completed').map(t=>t.id),criteriaIds:job.specification!.criteria.map(c=>c.id),files:[...new Set(job.tasks.flatMap(t=>t.files))],state:'pending',attempts:0};
-    job.tasks.push(task);job.gates=[];delete job.verifiedHead;return task;
+    if(job.repairAttempts>this.config.limits.retries){
+      // A generated test may itself be wrong. Original tests stay untouched; drop only factory-authored tests once and re-verify.
+      if(job.testFiles?.length&&!job.authoredTestsDropped){
+        const files=[...job.testFiles];
+        await git(job.worktree!,'rm','-q','--',...files);
+        await git(job.worktree!,'-c','user.name=Factory Bot','-c','user.email=factory@localhost','commit','-q','-m',`factory: drop authored tests that could not be satisfied\n\n${files.join('\n')}`);
+        job.commits.push(await git(job.worktree!,'rev-parse','HEAD'));job.testFiles=[];job.authoredTestsDropped=true;job.repairAttempts=0;job.gates=[];delete job.verifiedHead;
+        job.specification!.decisions.push(`Decided to drop factory-authored tests (${files.join(', ')}) because repairs were exhausted and they may encode a wrong expectation; the original test suite and all acceptance checks still gate integration.`);
+        await this.store.event(job.id,'tests.dropped',{files,reason:'repair retries exhausted'});return;
+      }
+      throw new Error('Quality repair retries exhausted; no changes integrated');
+    }
+    const authored=job.testFiles?.length?` Tests written by the independent test author (${job.testFiles.join(', ')}) are the specification: make them pass by fixing source code; they are read-only like every other test.`:'';
+    const task:Task={id:`repair-r${job.revision}-${job.repairAttempts}`,title:'Repair verification failures',instructions:`Repair implementation using the following independent evidence. Tests and validation configuration remain immutable.${authored}\n${evidence.slice(0,12000)}`,dependsOn:job.tasks.filter(t=>t.state==='completed').map(t=>t.id),criteriaIds:job.specification!.criteria.map(c=>c.id),files:[...new Set(job.tasks.flatMap(t=>t.files))],state:'pending',attempts:0};
+    job.tasks.push(task);job.gates=[];delete job.verifiedHead;
+  }
+  /** Once per revision: independent test author adds new tests. Its failure never fails the job; its files are removed. */
+  private async authorTests(job:Job):Promise<void>{
+    job.testsWrittenRevision=job.revision;await this.phase(job,'test-authoring');
+    const before=[...job.testFiles??[]],id=`tests-r${job.revision}`;
+    const task:Task={id,title:'Author new tests',instructions:'Add new test files covering the acceptance criteria.',dependsOn:[],criteriaIds:job.specification!.criteria.map(c=>c.id),files:[],state:'running',attempts:1};
+    try{
+      const summary=await this.agents.writeTests(job,task);const commit=await commitTask(job,id,this.store);
+      await this.store.event(job.id,'tests.committed',{taskId:id,commit:commit??null,files:(job.testFiles??[]).filter(f=>!before.includes(f)),summary});
+    }catch(error){
+      const added=(job.testFiles??[]).filter(f=>!before.includes(f));
+      for(const f of added){try{await rm(await safePath(job.worktree!,f),{force:true});}catch{/* best effort: integrity gate still guards */}}
+      if(added.length)try{await git(job.worktree!,'reset','-q','HEAD','--',...added);}catch{/* not staged */}
+      job.testFiles=before;await this.store.event(job.id,'tests.skipped',{taskId:id,removed:added,error:redact(errorText(error),this.store.secrets)});
+    }
+    await this.store.save(job);
   }
   private async execute(id:string):Promise<void>{
     try{await this.executeInner(id);}finally{this.watchers.get(id)?.();this.watchers.delete(id);}
@@ -165,13 +194,14 @@ export class Controller {
             continue;
           }
           if(job.tasks.some(t=>t.state==='pending'||t.state==='running'||t.state==='failed'))throw new Error('Task graph is blocked; no eligible task');
+          if(this.config.testAuthor&&job.testsWrittenRevision!==job.revision){await this.authorTests(job);if(job.changes.some(c=>c.state==='pending'))continue;}
           await this.phase(job,'quality-gates');const gates=await this.gates.run(job);
           if(job.changes.some(c=>c.state==='pending'))continue;
-          if(gates.some(g=>!g.passed)){this.repair(job,gates.filter(g=>!g.passed).map(g=>`${g.name}: ${g.evidence}`).join('\n'));await this.store.save(job);continue;}
+          if(gates.some(g=>!g.passed)){await this.repair(job,gates.filter(g=>!g.passed).map(g=>`${g.name}: ${g.evidence}`).join('\n'));await this.store.save(job);continue;}
           await this.phase(job,'independent-review');const start=Date.now(),review=await this.agents.review(job);
           job.gates.push({name:'independent-review',passed:review.approved,durationMs:Date.now()-start,evidence:JSON.stringify(review)});await this.store.save(job);
           if(job.changes.some(c=>c.state==='pending'))continue;
-          if(!review.approved){this.repair(job,JSON.stringify(review));await this.store.save(job);continue;}
+          if(!review.approved){await this.repair(job,JSON.stringify(review));await this.store.save(job);continue;}
           if(job.pauseRequested){await this.pauseFor(job,[]);return;}
           // Delivery record (FACTORY.md + factory-logs/) is committed on top of the verified head; only those paths may change.
           await this.phase(job,'delivery-record');const verified=job.verifiedHead!;

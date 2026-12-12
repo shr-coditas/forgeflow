@@ -63,12 +63,17 @@ export interface Job {
   verifiedHead?: string; capabilitiesVerified?: boolean; dependenciesInstalled?: boolean;
   repairAttempts?: number;
   servicesStarted?: boolean;
+  authoredTestsDropped?: boolean;
   /** UI library rules (e.g. Sunset UI agents/llms.txt) loaded after dependency install. */
   knowledge?: { source: string; text: string }[];
   /** GitHub issues already open when the job started (not treated as new stories). */
   seenIssues?: number[];
   issues?: IssueRef[];
   deliveredHead?: string;
+  /** New test files added by the independent test author (never baseline files). */
+  testFiles?: string[];
+  /** Revision for which the test author last ran (once per revision, not per repair). */
+  testsWrittenRevision?: number;
   reporting: { sent: number; failed: number; lastSuccess?: string; lastError?: string };
 }
 export const Review = z.object({

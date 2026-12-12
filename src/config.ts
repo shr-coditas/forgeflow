@@ -53,6 +53,8 @@ export const ConfigSchema = z.object({
     links: z.record(z.string(), HttpUrl).optional(),
   }).default(() => ({ keyEnv:'FACTORY_REPORT_KEY', intervalMs:60000, timeoutMs:10000, statuses:{queued:'queued',running:'running',paused:'paused',failed:'failed',done:'done'}, teamId:'forgeflow', format:'generic' as const })),
   knowledgeFiles: z.array(z.string()).default([]),
+  // Independent test author adds NEW test files after development, before quality gates.
+  testAuthor: z.boolean().default(true),
 }).strict();
 export type Config = z.infer<typeof ConfigSchema>;
 export async function loadConfig(path = 'factory.config.json'): Promise<Config> {
