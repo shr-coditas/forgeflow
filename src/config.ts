@@ -89,6 +89,9 @@ export function assertOpenWeight(model: string): void {
 /** One-line model switch: FACTORY_MODEL_URL (base URL or full endpoint) and FACTORY_MODEL override the file. */
 export function applyModelOverrides(c: Config, env: Record<string, string | undefined>): void {
   const url = env.FACTORY_MODEL_URL?.trim(), model = env.FACTORY_MODEL?.trim(), reviewer = env.FACTORY_REVIEWER_MODEL?.trim();
+  // FACTORY_MODEL_KEY_ENV names the variable holding the key, so several provider keys can live in .env side by side.
+  const keyEnv = env.FACTORY_MODEL_KEY_ENV?.trim();
+  if (keyEnv) c.model.keyEnv = keyEnv;
   if (url) c.model.endpoint = HttpUrl.parse(url);
   if (model) { c.model.model = model; if (!c.model.approvedOpenWeightModels.includes(model)) c.model.approvedOpenWeightModels.push(model); }
   if (reviewer) { c.model.reviewerModel = reviewer; if (!c.model.approvedOpenWeightModels.includes(reviewer)) c.model.approvedOpenWeightModels.push(reviewer); }

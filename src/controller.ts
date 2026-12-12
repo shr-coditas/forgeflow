@@ -28,7 +28,7 @@ export class Controller {
   private logTimers=new Map<string,()=>void>();
   readonly logs:LogPublisher;
   constructor(readonly config:Config){
-    const secrets=[config.model.keyEnv,config.reporting.keyEnv,config.controlKeyEnv].map(name=>process.env[name]).filter((v):v is string=>Boolean(v));
+    const secrets=[...new Set([config.model.keyEnv,'FACTORY_MODEL_KEY','OPENROUTER_API_KEY','GITHUB_TOKEN',config.reporting.keyEnv,config.controlKeyEnv])].map(name=>process.env[name]).filter((v):v is string=>Boolean(v));
     this.store=new Store(config.dataDir,secrets);this.model=new ModelClient(config,this.store);this.executor=new Executor(config);
     this.agents=new Agents(config,this.store,this.model,this.executor);this.gates=new QualityGates(config,this.store,this.executor);this.reporter=new Reporter(config,this.store);this.logs=new LogPublisher(config,this.store);
   }
