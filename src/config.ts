@@ -33,7 +33,15 @@ export const ConfigSchema = z.object({
     networkDuringChecks: z.boolean().default(false), memory: z.string().regex(/^\d+[mg]$/).default('1g'),
     cpus: z.number().positive().max(16).default(2),
     allowedScripts: z.array(z.string()).default(['build','test','lint','typecheck','test:unit','test:integration']),
-  }).default(() => ({ mode:'docker' as const, image:'node:22-bookworm-slim', installDependencies:true, allowInstallScripts:false, networkDuringChecks:false, memory:'1g', cpus:2, allowedScripts:['build','test','lint','typecheck','test:unit','test:integration'] })),
+    // auto: start docker compose services (e.g. PostgreSQL) and run db migrations before install/gates.
+    services: z.enum(['auto','off']).default('auto'),
+    // Extra environment variable NAMES passed through to repository commands (values never logged).
+    passEnv: z.array(z.string().regex(/^[A-Z_][A-Z0-9_]*$/)).default([]),
+  }).default(() => ({ mode:'docker' as const, image:'node:22-bookworm-slim', installDependencies:true, allowInstallScripts:false, networkDuringChecks:false, memory:'1g', cpus:2, allowedScripts:['build','test','lint','typecheck','test:unit','test:integration'], services:'auto' as const, passEnv:[] })),
+  github: z.object({
+    pollIssues: z.boolean().default(true), intervalMs: z.number().int().min(5000).max(600000).default(60000),
+    tokenEnv: z.string().default('GITHUB_TOKEN'), commentOnIssues: z.boolean().default(true),
+  }).default(() => ({ pollIssues:true, intervalMs:60000, tokenEnv:'GITHUB_TOKEN', commentOnIssues:true })),
   reporting: z.object({
     endpoint: HttpUrl.optional(), questionEndpoint: HttpUrl.optional(),
     keyEnv: z.string().default('FACTORY_REPORT_KEY'), intervalMs: z.number().int().min(100).max(60000).default(60000),

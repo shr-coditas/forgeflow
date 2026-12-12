@@ -8,7 +8,7 @@ export type Stage = typeof STAGES[number];
 
 const PHASE_STAGE: Record<string, Stage> = {
   'queued': 'probe', 'model-probe': 'probe', 'probe-complete': 'probe',
-  'repository-analysis': 'analyze', 'dependencies': 'analyze',
+  'repository-analysis': 'analyze', 'dependencies': 'analyze', 'services': 'analyze', 'delivery-record': 'ship',
   'specification': 'spec', 'planning': 'plan', 'change-planning': 'plan',
   'development': 'implement', 'independent-review': 'review', 'quality-gates': 'verify',
   'integrating': 'ship', 'complete': 'ship',
@@ -17,7 +17,8 @@ const PHASE_STAGE: Record<string, Stage> = {
 const PHASE_TEXT: Record<string, string> = {
   'queued': 'Queued', 'model-probe': 'Probing model endpoint capabilities',
   'repository-analysis': 'Analysing repository structure, scripts and conventions',
-  'dependencies': 'Installing dependencies', 'specification': 'Writing specification and acceptance criteria',
+  'dependencies': 'Installing dependencies', 'services': 'Starting database services and running migrations',
+  'delivery-record': 'Writing FACTORY.md and factory-logs', 'specification': 'Writing specification and acceptance criteria',
   'planning': 'Breaking the specification into tasks', 'change-planning': 'Applying a change request to the plan',
   'development': 'Implementing tasks', 'independent-review': 'Independent reviewer checking the diff',
   'quality-gates': 'Running build, tests, lint and acceptance checks', 'integrating': 'Integrating verified changes',

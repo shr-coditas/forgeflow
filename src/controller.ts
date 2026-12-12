@@ -11,12 +11,16 @@ import { QualityGates } from './gates.js';
 import { Reporter } from './reporting.js';
 import { analyzeRepository, commitTask, git, installDependencies, integrate, prepareRepository } from './repository.js';
 import { nextReadyTask } from './scheduler.js';
+import { loadUiKnowledge, startServices } from './workspace.js';
+import { deliveryOnlyChange, writeDelivery } from './delivery.js';
+import { GithubClient, IssueWatcher, gitAuthArgs, issueRequirement, parseRepoSlug, resolveGithubToken, type GithubIssue } from './github.js';
 import { errorText, now, redact } from './util.js';
 
 export class Controller {
   readonly store:Store;readonly model:ModelClient;readonly executor:Executor;readonly agents:Agents;readonly gates:QualityGates;readonly reporter:Reporter;
   readonly jobs=new Map<string,Job>();readonly running=new Map<string,Promise<void>>();
   private heartbeats=new Map<string,()=>void>();
+  private watchers=new Map<string,()=>void>();
   constructor(readonly config:Config){
     const secrets=[config.model.keyEnv,config.reporting.keyEnv,config.controlKeyEnv].map(name=>process.env[name]).filter((v):v is string=>Boolean(v));
     this.store=new Store(config.dataDir,secrets);this.model=new ModelClient(config,this.store);this.executor=new Executor(config);
@@ -59,12 +63,12 @@ export class Controller {
     for(const task of job.tasks)if(task.state==='failed')task.state='pending';
     await this.store.save(job);
   }
-  async change(id:string,requirement:string):Promise<string>{
+  async change(id:string,requirement:string,source:'human'|'github-issue'='human'):Promise<string>{
     if(!requirement.trim()||requirement.length>30000)throw new Error('Change request must contain 1–30,000 characters');
     const job=await this.get(id);
     if(job.status==='done'||job.phase==='integrating'||job.integratedCommit)throw new Error('Integration has started or completed; submit a new job for further changes');
     const change={id:`change-${randomUUID().slice(0,8)}`,requirement,state:'pending' as const,createdAt:now()};
-    job.changes.push(change);job.humanInterventions++;await this.store.save(job);await this.store.event(job.id,'change.received',change);return change.id;
+    job.changes.push(change);if(source==='human')job.humanInterventions++;await this.store.save(job);await this.store.event(job.id,'change.received',{...change,source});return change.id;
   }
   async run(id:string):Promise<void>{
     if(this.running.has(id))return this.running.get(id)!;
@@ -87,12 +91,47 @@ export class Controller {
     job.tasks.push(task);job.gates=[];delete job.verifiedHead;return task;
   }
   private async execute(id:string):Promise<void>{
+    try{await this.executeInner(id);}finally{this.watchers.get(id)?.();this.watchers.delete(id);}
+  }
+  /** Repository slug from the job input URL or the local clone's origin remote. */
+  async repoSlug(job:Job):Promise<string|undefined>{
+    const direct=parseRepoSlug(job.input.repository);if(direct)return direct;
+    if(!job.repositoryPath)return undefined;
+    try{return parseRepoSlug(await git(job.repositoryPath,'remote','get-url','origin'));}catch{return undefined;}
+  }
+  /** New GitHub issues during a run become change requests; after integration they become follow-up jobs. */
+  private async watchIssues(job:Job):Promise<void>{
+    if(!this.config.github.pollIssues||this.watchers.has(job.id))return;
+    const slug=await this.repoSlug(job);if(!slug){await this.store.event(job.id,'issues.disabled',{reason:'repository has no GitHub origin'});return;}
+    const client=new GithubClient(slug,await resolveGithubToken(this.config));
+    if(!job.seenIssues){
+      try{job.seenIssues=(await client.openIssues()).map(i=>i.number);}catch(error){await this.store.event(job.id,'issues.error',{error:errorText(error)});return;}
+      await this.store.save(job);await this.store.event(job.id,'issues.baseline',{slug,open:job.seenIssues});
+    }
+    const onIssue=async(issue:GithubIssue)=>{
+      job.seenIssues!.push(issue.number);job.issues??=[];
+      const ref={number:issue.number,title:issue.title,url:issue.url,receivedAt:now()};
+      try{
+        const changeId=await this.change(job.id,issueRequirement(issue),'github-issue');
+        job.issues.push({...ref,state:'change',changeId});
+        if(this.config.github.commentOnIssues)await client.comment(issue.number,`ForgeFlow picked this up as a change request for running job \`${job.id}\`. It will be planned, implemented, tested and reviewed, and the delivery commit will close this issue.`);
+      }catch(error){
+        // Integration already started: deliver as a follow-up job instead of disturbing verified work.
+        job.issues.push({...ref,state:'follow-up'});
+        if(this.config.github.commentOnIssues)await client.comment(issue.number,`ForgeFlow received this while job \`${job.id}\` was integrating (${errorText(error)}). It is queued as a follow-up job.`);
+      }
+      await this.store.save(job);await this.store.event(job.id,'issue.received',{number:issue.number,title:issue.title,state:job.issues.at(-1)!.state});
+    };
+    const watcher=new IssueWatcher(client,job.seenIssues,this.config.github.intervalMs,async issue=>{try{await onIssue(issue);}catch(error){await this.store.event(job.id,'issues.error',{issue:issue.number,error:errorText(error)});}},error=>void this.store.event(job.id,'issues.error',{error:errorText(error)}));
+    this.watchers.set(job.id,watcher.start());await this.store.event(job.id,'issues.watching',{slug,intervalMs:this.config.github.intervalMs});
+  }
+  private async executeInner(id:string):Promise<void>{
     const job=await this.get(id);if(job.status==='done')return;
     job.startedAt??=now();job.deadline??=Date.now()+this.config.limits.jobMs;job.status='running';delete job.error;this.startHeartbeat(job);
     try{
       if(job.integratedCommit){
         if(await git(job.repositoryPath!,'rev-parse','HEAD')!==job.integratedCommit)throw new Error('Integrated branch changed; inspect before retrying delivery');
-        if(job.input.push)await git(job.repositoryPath!,'push','origin',`HEAD:refs/heads/${job.input.baseBranch}`);
+        if(job.input.push)await git(job.repositoryPath!,...gitAuthArgs(await resolveGithubToken(this.config)),'push','origin',`HEAD:refs/heads/${job.input.baseBranch}`);
       }else{
         if(!job.capabilitiesVerified){await this.phase(job,'model-probe');await this.model.probe(job);job.capabilitiesVerified=true;await this.store.save(job);}
         await this.phase(job,'repository-analysis');await prepareRepository(job,this.config,this.store);
@@ -100,6 +139,9 @@ export class Controller {
         const missing=['build','test'].filter(s=>!job.analysis!.scripts[s]);
         if(missing.length)throw new ClarificationNeeded(`Repository lacks mandatory ${missing.join(', ')} scripts. Provide a repository with valid verification scripts; existing tests and manifests cannot be weakened or rewritten by the developer.`);
         if(!job.dependenciesInstalled){await this.phase(job,'dependencies');await installDependencies(job,this.config,this.store,this.executor);job.dependenciesInstalled=true;await this.store.save(job);}
+        if(!job.servicesStarted){await this.phase(job,'services');await startServices(job.worktree!,job,this.config,this.store);job.servicesStarted=true;await this.store.save(job);}
+        if(!job.knowledge){job.knowledge=await loadUiKnowledge(job.worktree!,(job.analysis.workspaces??[]).map(w=>w.path));await this.store.save(job);await this.store.event(job.id,'knowledge.loaded',{sources:job.knowledge.map(k=>k.source),chars:job.knowledge.reduce((n,k)=>n+k.text.length,0)});}
+        await this.watchIssues(job);
         if(!job.specification){await this.phase(job,'specification');job.specification=await this.agents.specify(job);await this.store.save(job);await this.store.artifact(job.id,`specification-r${job.revision}.json`,job.specification);}
         const unanswered=job.specification.questions.filter(q=>!job.clarifications.some(c=>c.question===q&&c.answer));
         if(unanswered.length){await this.pauseFor(job,unanswered);return;}
@@ -131,8 +173,17 @@ export class Controller {
           if(job.changes.some(c=>c.state==='pending'))continue;
           if(!review.approved){this.repair(job,JSON.stringify(review));await this.store.save(job);continue;}
           if(job.pauseRequested){await this.pauseFor(job,[]);return;}
+          // Delivery record (FACTORY.md + factory-logs/) is committed on top of the verified head; only those paths may change.
+          await this.phase(job,'delivery-record');const verified=job.verifiedHead!;
+          const head=await writeDelivery(job,this.store);
+          if(head){
+            const changed=(await git(job.worktree!,'diff','--name-only',verified,head)).split('\n').filter(Boolean);
+            if(!deliveryOnlyChange(changed))throw new Error(`Delivery commit touched non-delivery paths: ${changed.join(', ')}`);
+            job.verifiedHead=head;job.deliveredHead=head;job.commits.push(head);await this.store.save(job);
+          }
+          if(job.changes.some(c=>c.state==='pending'))continue;
           // Synchronously close the change-request window before the first integration await.
-          job.phase='integrating';await this.phase(job,'integrating');await integrate(job,this.store);break;
+          job.phase='integrating';await this.phase(job,'integrating');await integrate(job,this.store,gitAuthArgs(await resolveGithubToken(this.config)));break;
         }
       }
       job.status='done';job.phase='complete';job.endedAt=now();await this.store.save(job);await this.store.event(job.id,'job.completed',{commit:job.integratedCommit});await this.reporter.heartbeat(job);this.stopHeartbeat(job);
@@ -148,5 +199,5 @@ export class Controller {
     job.endedAt=now();await this.store.save(job);this.stopHeartbeat(job);return job;
   }
   async logPath(id:string):Promise<string>{await this.get(id);const path=join(this.store.jobDir(id),'events.jsonl');if(!existsSync(path))throw new Error('No events yet');return path;}
-  close():void{for(const stop of this.heartbeats.values())stop();this.heartbeats.clear();}
+  close():void{for(const stop of this.heartbeats.values())stop();this.heartbeats.clear();for(const stop of this.watchers.values())stop();this.watchers.clear();}
 }

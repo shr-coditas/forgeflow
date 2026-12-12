@@ -20,6 +20,11 @@ export class Store {
     await appendFile(join(dir,'events.jsonl'),`${line}\n`,{mode:0o600});
     process.stdout.write(`${line}\n`);
   }
+  /** Full prompt/response transcript for the delivery record; redacted, never echoed to stdout. */
+  async prompt(jobId: string, record: unknown): Promise<void> {
+    const dir=this.jobDir(jobId); await mkdir(dir,{recursive:true});
+    await appendFile(join(dir,'prompts.jsonl'),`${redact(JSON.stringify(record),this.secrets)}\n`,{mode:0o600});
+  }
   async artifact(jobId: string,name: string,value: unknown): Promise<void> {
     if (!/^[a-z0-9_.-]+$/i.test(name)) throw new Error('Invalid artifact name');
     await atomicJson(join(this.jobDir(jobId),name),JSON.parse(redact(JSON.stringify(value),this.secrets)));

@@ -59,7 +59,9 @@ export class ModelClient {
     const message=c.protocol==='openai-chat'
       ? z.object({choices:z.array(z.object({message:z.object({content:z.string().nullable().optional(),tool_calls:z.unknown().optional()}).passthrough()})).min(1)}).parse(data).choices[0]!.message
       : z.object({message:z.object({content:z.string().optional(),tool_calls:z.unknown().optional()}).passthrough()}).parse(data).message;
-    return {content:message.content??'',toolCalls:message.tool_calls,usage};
+    const content=message.content??'';
+    await this.store.prompt(job.id,{call:job.modelCalls,role,model,at:now(),durationMs:Date.now()-start,usage,messages,response:content,toolCalls:message.tool_calls});
+    return {content,toolCalls:message.tool_calls,usage};
   }
   /**
    * normalize repairs harmless model habits (echoed keys) before strict parsing;

@@ -9,7 +9,7 @@ import { mkdtemp, mkdir, writeFile, readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { ConfigSchema, loadConfig } from '../src/config.js';
 import { Controller } from '../src/controller.js';
 
@@ -121,6 +121,7 @@ const checks: [string, boolean][] = [
     ? final.changes.length > 0 && final.changes.every(c => c.state === 'applied') && final.revision > 1 && final.tasks.some(t => t.state === 'completed')
     : final.tasks.some(t => t.id === 'T1' && t.state === 'completed') && final.tasks.some(t => t.id === 'T2' && t.state === 'completed')],
   ['commits on main are by the factory identity', log.split('\n').slice(0, -1).every(l => l.startsWith('Factory Bot'))],
+  ['FACTORY.md and factory-logs/ delivered on main', existsSync(join(repo, 'FACTORY.md')) && existsSync(join(repo, 'factory-logs', final.id, 'prompts.jsonl')) && readFileSync(join(repo, 'FACTORY.md'), 'utf8').includes(final.id)],
   ['existing test still passes on main', (() => { try { execFileSync('node', ['--test', 'test/math.test.mjs'], { cwd: repo, stdio: 'pipe' }); return true; } catch { return false; } })()],
   ['every gate passed incl. independent review', final.gates.length > 0 && final.gates.every(g => g.passed) && final.gates.some(g => g.name === 'independent-review')],
   ['pipeline stages reported first', events[0]?.type === 'pipeline'],

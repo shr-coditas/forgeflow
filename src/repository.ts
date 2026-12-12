@@ -1,12 +1,16 @@
 import { mkdir, readFile, lstat, realpath } from 'node:fs/promises';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { existsSync } from 'node:fs';
 import { z } from 'zod';
 import type { Config } from './config.js';
 import type { Job, RepoAnalysis } from './types.js';
 import { Store } from './store.js';
 import { runCommand, Executor } from './process.js';
+import { gitAuthArgs, resolveGithubToken } from './github.js';
 import { atomicJson, hash, isProtected, isSensitive, readJson, safePath } from './util.js';
+import { envFilePath, findComposeFile, parseWorkspaceGlobs, workspacePackageManifests } from './workspace.js';
+
+const Manifest=z.object({name:z.string().optional(),scripts:z.record(z.string(),z.string()).default({}),dependencies:z.record(z.string(),z.string()).default({}),devDependencies:z.record(z.string(),z.string()).default({}),packageManager:z.string().optional(),workspaces:z.union([z.array(z.string()),z.object({packages:z.array(z.string()).default([])}).passthrough()]).optional().catch(undefined)}).passthrough();
 
 export async function git(cwd:string,...args:string[]):Promise<string> {
   const r=await runCommand('git',['-c','core.hooksPath=/dev/null','-c','core.autocrlf=false',...args],cwd,{timeoutMs:120000,maxOutputBytes:2000000});
@@ -20,7 +24,8 @@ export async function prepareRepository(job:Job,config:Config,store:Store):Promi
   if(/^https:\/\/github\.com\/[^/\s]+\/[^/\s]+(?:\.git)?$/.test(source)){
     const url=new URL(source); if(url.username||url.password||url.search||url.hash) throw new Error('Repository URL must not contain credentials or query parameters');
     repo=join(config.dataDir,'repositories',job.id); await mkdir(join(config.dataDir,'repositories'),{recursive:true});
-    await git(config.dataDir,'clone','--no-local','--',source,repo);
+    // Private repos: token travels only as a per-command header, never in .git/config or URLs.
+    await git(config.dataDir,...gitAuthArgs(await resolveGithubToken(config)),'clone','--no-local','--',source,repo);
   }else{
     if(/^[a-z]+:\/\//i.test(source)) throw new Error('Only HTTPS GitHub URLs or local Git repositories are accepted');
     repo=await realpath(resolve(source));
@@ -40,7 +45,7 @@ export async function prepareRepository(job:Job,config:Config,store:Store):Promi
 export async function analyzeRepository(job:Job,config:Config,store:Store):Promise<RepoAnalysis> {
   const root=job.worktree!;
   const head=await git(root,'rev-parse','HEAD');
-  const cacheKey=hash(`${head}:analysis-v3`),cachePath=join(config.dataDir,'cache',`${cacheKey}.json`);
+  const cacheKey=hash(`${head}:analysis-v4`),cachePath=join(config.dataDir,'cache',`${cacheKey}.json`);
   if(existsSync(cachePath)){
     const cached=await readJson<RepoAnalysis>(cachePath); await store.event(job.id,'analysis.cache_hit',{cacheKey}); return cached;
   }
@@ -49,20 +54,32 @@ export async function analyzeRepository(job:Job,config:Config,store:Store):Promi
   const files=tracked.filter(p=>!isSensitive(p));
   const manifestPath=await safePath(root,'package.json');
   const manifest=await readFile(manifestPath,'utf8');
-  const pkg=z.object({scripts:z.record(z.string(),z.string()).default({}),dependencies:z.record(z.string(),z.string()).default({}),devDependencies:z.record(z.string(),z.string()).default({}),packageManager:z.string().optional()}).passthrough().parse(JSON.parse(manifest));
-  const dependencies={...pkg.dependencies,...pkg.devDependencies};
-  const stack=Object.keys(dependencies).filter(x=>/fastify|prisma|zod|jwt|react|router|sunset|typescript|vitest|jest|eslint/.test(x)).map(x=>`${x}@${dependencies[x]}`);
+  const pkg=Manifest.parse(JSON.parse(manifest));
+  const globs=files.includes('pnpm-workspace.yaml')?parseWorkspaceGlobs(await readFile(await safePath(root,'pnpm-workspace.yaml'),'utf8')):Array.isArray(pkg.workspaces)?pkg.workspaces:pkg.workspaces?.packages??[];
+  const workspaces:NonNullable<RepoAnalysis['workspaces']>=[],workspaceManifests=workspacePackageManifests(files,globs),workspaceText:Record<string,string>={};
+  let dependencies={...pkg.dependencies,...pkg.devDependencies};
+  for(const p of workspaceManifests){
+    try{
+      const text=await readFile(await safePath(root,p),'utf8'),w=Manifest.parse(JSON.parse(text)),deps={...w.dependencies,...w.devDependencies};
+      workspaces.push({path:dirname(p),name:w.name,scripts:w.scripts,dependencies:Object.keys(deps)}); workspaceText[p]=text; dependencies={...deps,...dependencies};
+    }catch{/* unreadable workspace manifest: skipped */}
+  }
+  const stack=Object.keys(dependencies).filter(x=>/fastify|prisma|drizzle|zod|jwt|react|router|sunset|typescript|vitest|vite|jest|eslint|@tanstack|playwright|postgres|^pg$/.test(x)).map(x=>`${x}@${dependencies[x]}`);
+  const composeFile=findComposeFile(files);
   const packageManager=pkg.packageManager?.startsWith('pnpm')||files.includes('pnpm-lock.yaml')?'pnpm':pkg.packageManager?.startsWith('yarn')||files.includes('yarn.lock')?'yarn':'npm';
   const context:Record<string,string>={},protectedHashes:Record<string,string>={};
   let budget=config.limits.maxContextChars;
-  const preferred=files.filter(p=>/(^|\/)(README\.md|AGENTS\.md|tsconfig[^/]*\.json|schema\.prisma)$/.test(p));
+  const dirs=['',...workspaces.map(w=>w.path)];
+  const envExamples=tracked.filter(p=>dirs.some(d=>p===(d?`${d}/.env.example`:'.env.example')));
+  const preferred=[...files.filter(p=>/(^|\/)(README\.md|AGENTS\.md|CLAUDE\.md|tsconfig[^/]*\.json|schema\.prisma|drizzle\.config\.[cm]?[jt]s)$/.test(p)||p==='pnpm-workspace.yaml'||p===composeFile),...envExamples,...workspaceManifests];
   for(const p of preferred){
     if(budget<=0) break;
-    const full=await safePath(root,p); const stat=await lstat(full); if(!stat.isFile()) continue;
-    const text=(await readFile(full,'utf8')).slice(0,Math.min(budget,8000)); context[p]=text;budget-=text.length;
+    const env=p.endsWith('.env.example'),full=env?await envFilePath(root,p.includes('/')?dirname(p):'','.env.example'):await safePath(root,p); if(!full) continue;
+    const stat=await lstat(full); if(!stat.isFile()) continue;
+    const text=(workspaceText[p]??await readFile(full,'utf8')).slice(0,Math.min(budget,workspaceText[p]!==undefined?3000:8000)); context[p]=text;budget-=text.length;
   }
-  const validationScripts=Object.entries(pkg.scripts).filter(([name])=>/^(build|test|lint|typecheck|check|verify)(:|$)/.test(name)).map(([,command])=>command);
-  const executedFiles=validationScripts.flatMap(command=>[...command.matchAll(/(?:^|[;&|]\s*|\s)(?:node|tsx|ts-node)\s+(?!-)([\w./-]+\.[cm]?[jt]s)(?=\s|$)/g)].map(match=>match[1]!.replace(/^\.\//,'')));
+  const validationScripts=[{dir:'',scripts:pkg.scripts},...workspaces.map(w=>({dir:w.path,scripts:w.scripts}))].flatMap(({dir,scripts})=>Object.entries(scripts).filter(([name])=>/^(build|test|lint|typecheck|check|verify)(:|$)/.test(name)).map(([,command])=>({dir,command})));
+  const executedFiles=validationScripts.flatMap(({dir,command})=>[...command.matchAll(/(?:^|[;&|]\s*|\s)(?:node|tsx|ts-node)\s+(?!-)([\w./-]+\.[cm]?[jt]s)(?=\s|$)/g)].map(match=>(dir?`${dir}/`:'')+match[1]!.replace(/^\.\//,'')));
   const validationEntrypoints=files.filter(p=>/(^|\/)(scripts|tools)\//.test(p)||executedFiles.includes(p)||/(^|\/)(build|lint|check|verify|validate|test)[^/]*\.[cm]?[jt]s$/.test(p));
   for(const p of files.filter(p=>isProtected(p)||validationEntrypoints.includes(p))){
     const full=await safePath(root,p); const stat=await lstat(full); if(!stat.isFile()) throw new Error(`Protected file is not a regular file: ${p}`);
@@ -71,13 +88,13 @@ export async function analyzeRepository(job:Job,config:Config,store:Store):Promi
   const warnings:string[]=[];
   for(const required of ['build','test']) if(!pkg.scripts[required]) warnings.push(`Mandatory ${required} script is absent; job will require clarification`);
   if(Object.keys(dependencies).some(p=>/sunset/i.test(p))&&!config.knowledgeFiles.length) warnings.push('Sunset UI detected: use repository examples; external API documentation is not configured');
-  const result:RepoAnalysis={head,cacheKey,files,scripts:pkg.scripts,packageManager,stack,context,protectedHashes,manifest,warnings};
+  const result:RepoAnalysis={head,cacheKey,files,scripts:pkg.scripts,packageManager,stack,context,protectedHashes,manifest,warnings,...workspaces.length?{workspaces}:{},...composeFile?{composeFile}:{}};
   await atomicJson(cachePath,result); await store.artifact(job.id,'analysis.json',result); return result;
 }
 export async function installDependencies(job:Job,config:Config,store:Store,executor:Executor):Promise<void> {
   if(!config.execution.installDependencies) return;
   const a=job.analysis!,manager=a.packageManager;
-  const args=manager==='npm'?[a.files.includes('package-lock.json')?'ci':'install','--no-audit','--no-fund']:manager==='pnpm'?['install','--frozen-lockfile']:['install','--immutable'];
+  const args=manager==='npm'?[a.files.includes('package-lock.json')?'ci':'install','--no-audit','--no-fund']:manager==='pnpm'?(a.files.includes('pnpm-lock.yaml')?['install','--frozen-lockfile']:['install']):['install','--immutable'];
   if(!config.execution.allowInstallScripts) args.push('--ignore-scripts');
   if(manager==='npm'&&!a.files.includes('package-lock.json'))args.push('--package-lock=false');
   const r=await executor.run(job.worktree!,manager,args,true);
@@ -103,7 +120,7 @@ export async function commitTask(job:Job,taskId:string,store:Store):Promise<stri
   const commit=await git(job.worktree!,'rev-parse','HEAD'); job.commits.push(commit);
   await store.event(job.id,'task.committed',{taskId,commit}); return commit;
 }
-export async function integrate(job:Job,store:Store):Promise<void> {
+export async function integrate(job:Job,store:Store,authArgs:string[]=[]):Promise<void> {
   const mandatory=['build','test','lint','acceptance','security','protected-files','clean-worktree','independent-review'];
   if(job.gates.some(g=>!g.passed)||mandatory.some(name=>!job.gates.some(g=>g.name===name&&g.passed))) throw new Error('Integration requires all mandatory passing gates and independent review');
   if(job.changes.some(c=>c.state==='pending')||job.pauseRequested||job.tasks.some(t=>t.state!=='completed'&&t.state!=='superseded')) throw new Error('Integration blocked by unfinished work');
@@ -118,7 +135,7 @@ export async function integrate(job:Job,store:Store):Promise<void> {
   job.integratedCommit=await git(repo,'rev-parse','HEAD');
   await store.save(job); await store.event(job.id,'repository.integrated',{commit:job.integratedCommit,branch:job.input.baseBranch});
   if(job.input.push){
-    await git(repo,'push','origin',`HEAD:refs/heads/${job.input.baseBranch}`);
+    await git(repo,...authArgs,'push','origin',`HEAD:refs/heads/${job.input.baseBranch}`);
     await store.event(job.id,'repository.pushed',{commit:job.integratedCommit});
   }
 }

@@ -45,7 +45,12 @@ export interface RepoAnalysis {
   head: string; cacheKey: string; files: string[]; scripts: Record<string, string>;
   packageManager: 'npm' | 'pnpm' | 'yarn'; stack: string[]; context: Record<string, string>;
   protectedHashes: Record<string, string>; manifest: string; warnings: string[];
+  /** pnpm/npm workspace packages (path of the package directory, '' never used for root). */
+  workspaces?: { path: string; name?: string; scripts: Record<string, string>; dependencies: string[] }[];
+  /** docker compose file at repo root, if any. */
+  composeFile?: string;
 }
+export interface IssueRef { number: number; title: string; url: string; state: 'change' | 'follow-up' | 'initial'; changeId?: string; receivedAt: string; }
 export interface Job {
   id: string; input: JobInput; status: Status; phase: string; createdAt: string; updatedAt: string;
   startedAt?: string; endedAt?: string; deadline?: number;
@@ -57,6 +62,13 @@ export interface Job {
   pauseRequested: boolean; error?: string; integratedCommit?: string;
   verifiedHead?: string; capabilitiesVerified?: boolean; dependenciesInstalled?: boolean;
   repairAttempts?: number;
+  servicesStarted?: boolean;
+  /** UI library rules (e.g. Sunset UI agents/llms.txt) loaded after dependency install. */
+  knowledge?: { source: string; text: string }[];
+  /** GitHub issues already open when the job started (not treated as new stories). */
+  seenIssues?: number[];
+  issues?: IssueRef[];
+  deliveredHead?: string;
   reporting: { sent: number; failed: number; lastSuccess?: string; lastError?: string };
 }
 export const Review = z.object({
