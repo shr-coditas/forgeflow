@@ -85,11 +85,16 @@ export class Reporter {
       // Persist before sending: a crash may resend the same stable idempotency key.
       await atomicJson(this.outboxPath(job),[...pending,report,...outbox.slice(outbox.indexOf(report)+1)]);
       try{
-        const headers:Record<string,string>={'Content-Type':'application/json','Idempotency-Key':report.id};
-        const key=process.env[this.config.reporting.keyEnv];if(key)headers.Authorization=`Bearer ${key}`;
-        const response=await fetch(report.endpoint,{method:'POST',headers,body:redact(JSON.stringify(report.body),this.store.secrets),signal:AbortSignal.timeout(this.config.reporting.timeoutMs)});
-        await response.body?.cancel();
-        if(!response.ok)throw new Error(`Reporting HTTP ${response.status}`);
+        let result=await this.post(report.endpoint,report.id,report.body);
+        // The board keeps one stage list per team. If another run with the same team token replaced it,
+        // re-declare our stages once and retry, instead of losing heartbeats until the job ends.
+        const body=report.body as Record<string,unknown>;
+        if(!result.ok&&result.status===400&&this.config.reporting.format==='factory-floor'&&/stages/i.test(result.text)&&typeof body.stage==='string'&&body.type!=='pipeline'){
+          const pipeline=await this.post(report.endpoint,randomUUID(),pipelineEvent(body.stage as Stage));
+          await this.store.event(job.id,'pipeline.redeclared',{reason:redact(result.text,this.store.secrets).slice(0,300),status:pipeline.status});
+          if(pipeline.ok) result=await this.post(report.endpoint,report.id,report.body);
+        }
+        if(!result.ok)throw new Error(`Reporting HTTP ${result.status}${result.text?`: ${result.text.slice(0,300)}`:''}`);
         job.reporting.sent++;job.reporting.lastSuccess=now();delete job.reporting.lastError;
         await this.store.event(job.id,'heartbeat.sent',{reportId:report.id,attempt:report.attempts});
       }catch(error){
@@ -99,6 +104,14 @@ export class Reporter {
       }
     }
     await atomicJson(this.outboxPath(job),pending);await this.store.save(job);
+  }
+  private async post(endpoint:string,id:string,payload:unknown):Promise<{ok:boolean;status:number;text:string}>{
+    const headers:Record<string,string>={'Content-Type':'application/json','Idempotency-Key':id};
+    const key=process.env[this.config.reporting.keyEnv];if(key)headers.Authorization=`Bearer ${key}`;
+    const response=await fetch(endpoint,{method:'POST',headers,body:redact(JSON.stringify(payload),this.store.secrets),signal:AbortSignal.timeout(this.config.reporting.timeoutMs)});
+    if(response.ok){await response.body?.cancel();return {ok:true,status:response.status,text:''};}
+    const text=await response.text().catch(()=>'');
+    return {ok:false,status:response.status,text:redact(text,this.store.secrets).slice(0,1000)};
   }
   start(job:Job):()=>void{
     const beat=()=>{void this.heartbeat(job).catch(error=>this.store.event(job.id,'heartbeat.error',{error:errorText(error)}));};

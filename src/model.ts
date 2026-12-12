@@ -30,7 +30,8 @@ export class ModelClient {
     const headers:Record<string,string>={'Content-Type':'application/json'};
     if(c.auth==='bearer') headers.Authorization=`Bearer ${key}`;
     if(c.auth==='header') headers[c.authHeader]=key!;
-    const maxTokens=Math.min(c.maxOutputTokens,this.config.limits.maxTokens-used);
+    // Probes need a few tokens; a degenerate repetition loop must not burn the full output budget.
+    const maxTokens=Math.min(role==='probe'?256:c.maxOutputTokens,this.config.limits.maxTokens-used);
     const body:Record<string,unknown>={model,messages,stream:false};
     if(c.protocol==='openai-chat'){
       body.max_tokens=maxTokens; body.temperature=0;
@@ -45,7 +46,8 @@ export class ModelClient {
     job.modelCalls++; await this.store.save(job);
     const start=Date.now();
     await this.store.event(job.id,'model.request',{role,model,call:job.modelCalls,promptHash:hash(JSON.stringify(messages)),promptChars:JSON.stringify(messages).length});
-    const timeout=Math.min(c.timeoutMs,Math.max(1,(job.deadline??Infinity)-Date.now()));
+    // A connectivity probe must fail fast; a hung connection should not cost the full generation timeout.
+    const timeout=Math.min(role==='probe'?Math.min(60000,c.timeoutMs):c.timeoutMs,Math.max(1,(job.deadline??Infinity)-Date.now()));
     const response=await fetch(c.endpoint,{method:'POST',headers,body:JSON.stringify(body),signal:AbortSignal.timeout(timeout)});
     if(!response.ok) throw new Error(`Model HTTP ${response.status}: ${(await response.text()).slice(0,1000)}`);
     const raw=await response.text();
