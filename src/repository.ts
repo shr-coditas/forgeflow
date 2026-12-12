@@ -25,7 +25,8 @@ export async function prepareRepository(job:Job,config:Config,store:Store):Promi
     const url=new URL(source); if(url.username||url.password||url.search||url.hash) throw new Error('Repository URL must not contain credentials or query parameters');
     repo=join(config.dataDir,'repositories',job.id); await mkdir(join(config.dataDir,'repositories'),{recursive:true});
     // Private repos: token travels only as a per-command header, never in .git/config or URLs.
-    await git(config.dataDir,...gitAuthArgs(await resolveGithubToken(config)),'clone','--no-local','--',source,repo);
+    // A resumed job reuses its earlier clone.
+    if(!existsSync(join(repo,'.git')))await git(config.dataDir,...gitAuthArgs(await resolveGithubToken(config)),'clone','--no-local','--',source,repo);
   }else{
     if(/^[a-z]+:\/\//i.test(source)) throw new Error('Only HTTPS GitHub URLs or local Git repositories are accepted');
     repo=await realpath(resolve(source));
@@ -33,8 +34,18 @@ export async function prepareRepository(job:Job,config:Config,store:Store):Promi
   }
   await git(repo,'check-ref-format','--branch',job.input.baseBranch);
   if(await git(repo,'status','--porcelain')) throw new Error('Target repository must be clean before starting');
-  const current=await git(repo,'branch','--show-current');
-  if(current!==job.input.baseBranch) throw new Error(`Target must have ${job.input.baseBranch} checked out; current branch is ${current}`);
+  const current=await git(repo,'branch','--show-current'),target=job.input.baseBranch;
+  if(current!==target){
+    const exists=async(ref:string)=>{try{await git(repo,'rev-parse','--verify','--quiet',`${ref}^{commit}`);return true;}catch{return false;}};
+    if(await exists(`refs/heads/${target}`)) await git(repo,'checkout','--quiet',target);
+    else if(await exists(`refs/remotes/origin/${target}`)) await git(repo,'checkout','--quiet','-b',target,'--track',`origin/${target}`);
+    else{
+      // Requested feature branch does not exist yet: create it from the current default branch and work there.
+      await git(repo,'checkout','--quiet','-b',target);
+      await store.event(job.id,'branch.created',{branch:target,from:current||'HEAD'});
+    }
+    await store.event(job.id,'branch.checked_out',{branch:target,previous:current});
+  }
   const head=await git(repo,'rev-parse',job.input.baseBranch);
   const branch=`factory/${job.id}`,worktree=join(config.worktreeRoot,job.id,'repo');
   await mkdir(join(config.worktreeRoot,job.id),{recursive:true});
