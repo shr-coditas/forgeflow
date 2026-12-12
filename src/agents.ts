@@ -156,7 +156,9 @@ export class Agents {
     if(step.tool==='clarify')throw new ClarificationNeeded(step.question);
     if(step.tool==='check'){
       // Models often send a full command ("npm run build"); accept it when it names a verification script.
-      const script=scriptName(step.script);
+      let script=scriptName(step.script);
+      // "api:typecheck" in a workspace without per-project units: fall back to the root script of that verb.
+      if(!job.analysis!.scripts[script]&&!unitScript(job,script)){const verb=script.slice(script.indexOf(':')+1);if(script.includes(':')&&job.analysis!.scripts[verb]&&!/(^|:)(generate|codegen|gen)$/.test(script))script=verb;}
       // A scaffolded project is installed (when its package.json changed) before its checks run.
       if(job.scaffolded&&job.baseHead)await ensureScaffold(job,this.config,this.store,this.executor);
       const unit=unitScript(job,script);
