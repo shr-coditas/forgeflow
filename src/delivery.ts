@@ -14,11 +14,11 @@ export const MAX_LOG_BYTES = 5 * 1024 * 1024;
 const SKIP = new Set(['state.json', 'outbox.json', 'heartbeat.json']);
 const STANDARD = ['events.jsonl', 'prompts.jsonl', 'summary.json'];
 
-const clip = (text: string, max = 300) => text.length <= max ? text : `${text.slice(0, max - 1)}…`;
-const cell = (text: unknown, max = 160) => clip(String(text ?? '').replace(/\r?\n/g, ' ').replace(/\|/g, '\\|').trim(), max) || '—';
+export const clip = (text: string, max = 300) => text.length <= max ? text : `${text.slice(0, max - 1)}…`;
+export const cell = (text: unknown, max = 160) => clip(String(text ?? '').replace(/\r?\n/g, ' ').replace(/\|/g, '\\|').trim(), max) || '—';
 const quote = (text: string) => text.split(/\r?\n/).map(l => `> ${l}`).join('\n');
-const n = (v: number) => v.toLocaleString('en-US');
-function duration(ms: number): string {
+export const n = (v: number) => v.toLocaleString('en-US');
+export function duration(ms: number): string {
   if (!Number.isFinite(ms) || ms < 0) return '—';
   const s = Math.round(ms / 1000), h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60);
   return h ? `${h}h ${m}m ${s % 60}s` : m ? `${m}m ${s % 60}s` : ms < 1000 ? `${ms}ms` : `${s}s`;
@@ -26,7 +26,7 @@ function duration(ms: number): string {
 function check(c: Check): string {
   return c.kind === 'script' ? `script \`${c.script}\`` : `${c.kind} \`${c.path}\`: "${cell(c.text, 80)}"`;
 }
-function totals(rows: Job['usage']) {
+export function totals(rows: Job['usage']) {
   return rows.reduce((t, u) => ({ input: t.input + (u.input ?? 0), output: t.output + (u.output ?? 0), total: t.total + (u.total ?? 0), calls: t.calls + 1 }), { input: 0, output: 0, total: 0, calls: 0 });
 }
 function grouped(job: Job, key: 'role' | 'model') {
@@ -45,6 +45,13 @@ export function truncateLog(text: string, limit = MAX_LOG_BYTES): string {
   while (lines.length > 1 && size > limit - 200) { size -= Buffer.byteLength(lines.shift()!) + 1; dropped++; }
   const kept = lines.join('\n');
   return `${JSON.stringify({ truncated: true, droppedOldestLines: dropped, note: `log truncated to ${limit} bytes` })}\n${Buffer.byteLength(kept) > limit ? kept.slice(-Math.floor(limit / 4)) : kept}`;
+}
+
+/** Redacts with the given secrets, then keeps the newest lines within the size limit. */
+export const sanitizeLog = (text: string, secrets: string[]) => truncateLog(redact(text, secrets));
+/** Runtime log files of a store job directory worth publishing: events, prompts and JSON artifacts (never state/outbox/heartbeat), sorted. */
+export async function logFiles(source: string): Promise<string[]> {
+  return existsSync(source) ? (await readdir(source)).filter(f => f === 'events.jsonl' || f === 'prompts.jsonl' || (f.endsWith('.json') && !SKIP.has(f) && /^[a-z0-9_.-]+$/i.test(f))).sort() : [];
 }
 
 export function renderFactoryMd(job: Job, previous?: string, files?: string[]): string {
@@ -106,14 +113,14 @@ export async function writeDelivery(job: Job, store: Store): Promise<string | un
   const root = job.worktree; if (!root) throw new Error('Delivery requires a prepared worktree');
   const source = store.jobDir(job.id), rel = `factory-logs/${job.id}`;
   await mkdir(await safePath(root, rel), { recursive: true });
-  const names = existsSync(source) ? (await readdir(source)).filter(f => f === 'events.jsonl' || f === 'prompts.jsonl' || (f.endsWith('.json') && !SKIP.has(f) && /^[a-z0-9_.-]+$/i.test(f))) : [];
+  const names = await logFiles(source);
   let bytes = 0; const files: string[] = [];
   const put = async (name: string, text: string) => {
-    const content = truncateLog(redact(text, store.secrets));
+    const content = sanitizeLog(text, store.secrets);
     await writeFile(await safePath(root, `${rel}/${name}`), content, { mode: 0o644 });
     bytes += Buffer.byteLength(content); files.push(name);
   };
-  for (const name of names.sort()) await put(name, await readFile(join(source, name), 'utf8'));
+  for (const name of names) await put(name, await readFile(join(source, name), 'utf8'));
   const sum = totals(job.usage);
   await put('summary.json', JSON.stringify({
     jobId: job.id, status: job.status, phase: job.phase, revision: job.revision, startedAt: job.startedAt, endedAt: job.endedAt, updatedAt: job.updatedAt,

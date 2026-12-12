@@ -52,6 +52,11 @@ export const ConfigSchema = z.object({
     format: z.enum(['generic', 'factory-floor']).default('generic'),
     links: z.record(z.string(), HttpUrl).optional(),
   }).default(() => ({ keyEnv:'FACTORY_REPORT_KEY', intervalMs:60000, timeoutMs:10000, statuses:{queued:'queued',running:'running',paused:'paused',failed:'failed',done:'done'}, teamId:'forgeflow', format:'generic' as const })),
+  // Runtime logs pushed while the job runs to an orphan branch of the target repository (no shared history with code).
+  logs: z.object({
+    publish: z.boolean().default(true), branch: z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9/_.-]*$/).default('factory-logs'),
+    intervalMs: z.number().int().min(15000).max(3600000).default(120000),
+  }).default(() => ({ publish:true, branch:'factory-logs', intervalMs:120000 })),
   knowledgeFiles: z.array(z.string()).default([]),
   // Independent test author adds NEW test files after development, before quality gates.
   testAuthor: z.boolean().default(true),

@@ -1,8 +1,9 @@
 import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { dirname, isAbsolute, join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import type { Config } from './config.js';
+import type { RepoAnalysis } from './types.js';
 
 export interface CommandResult { code:number; stdout:string; stderr:string; durationMs:number; timedOut:boolean; outputLimited:boolean; }
 export interface CommandOptions { timeoutMs?:number; maxOutputBytes?:number; env?:NodeJS.ProcessEnv; onKill?:()=>void; }
@@ -31,8 +32,28 @@ export async function runCommand(file:string,args:string[],cwd:string,options:Co
   }else if((file==='pnpm'||file==='yarn'||file==='corepack')&&process.platform==='win32'){
     if(args.some(a=>!/^[-\w:./=]+$/.test(a))) throw new Error('Unsafe package manager argument');
     args=['/d','/s','/c',`${file}.cmd ${args.join(' ')}`]; file=process.env.ComSpec??'cmd.exe';
+  }else if(process.platform==='win32'&&file!=='git'&&file!=='docker'&&winBatch(file)){
+    // Batch shims (mvn.cmd, gradlew.bat, composer.bat, mix.bat, ...) only run through cmd.exe: same argument allowlist, plus \ for paths.
+    if([file,...args].some(a=>!/^[-\w:./=\\]+$/.test(a))) throw new Error('Unsafe batch-file argument');
+    args=['/d','/s','/c',[file,...args].join(' ')]; file=process.env.ComSpec??'cmd.exe';
   }
   return spawnCommand(file,args,cwd,options);
+}
+const batchCache=new Map<string,boolean>();
+/** Windows: whether `file` is a .cmd/.bat script, or a bare name PATH resolves to one before any .exe/.com (CreateProcess cannot start those). */
+function winBatch(file:string):boolean {
+  if(/\.(cmd|bat)$/i.test(file)) return true;
+  if(/[\\/]|\.(exe|com)$/i.test(file)) return false;
+  let cached=batchCache.get(file);
+  if(cached===undefined){
+    cached=false;
+    for(const dir of (process.env.PATH??'').split(';').filter(Boolean)){
+      if(['.com','.exe'].some(e=>existsSync(join(dir,file+e)))) break;
+      if(['.cmd','.bat'].some(e=>existsSync(join(dir,file+e)))){cached=true;break;}
+    }
+    batchCache.set(file,cached);
+  }
+  return cached;
 }
 function spawnCommand(file:string,args:string[],cwd:string,options:CommandOptions):Promise<CommandResult> {
   return new Promise((resolve,reject)=>{
@@ -65,6 +86,7 @@ export class Executor {
   async run(worktree:string,program:string,args:string[],install=false):Promise<CommandResult> {
     const opts:CommandOptions={timeoutMs:this.config.limits.commandMs,maxOutputBytes:this.config.limits.maxOutputBytes,env:commandEnv(this.config)};
     if(this.config.execution.mode==='host') return runCommand(program,args,worktree,opts);
+    if(isAbsolute(program)) throw new Error(`${program} is a host path (e.g. a Python venv); this toolchain needs execution.mode "host" or job commands that exist in the ${this.config.execution.image} image`);
     const name=`forgeflow-${randomUUID()}`;
     const c=this.config.execution;
     opts.onKill=()=>{spawn('docker',['rm','-f',name],{stdio:'ignore',windowsHide:true}).on('error',()=>{});};
@@ -77,8 +99,12 @@ export class Executor {
     dockerArgs.push(c.image,program,...args);
     return runCommand('docker',dockerArgs,worktree,opts);
   }
-  async script(worktree:string,manager:string,name:string):Promise<CommandResult> {
+  /** Runs verification script `name`: the toolchain argv when the analysis has one, else `<manager> run <name>`. */
+  async script(worktree:string,manager:string,name:string,analysis?:Pick<RepoAnalysis,'toolchain'>):Promise<CommandResult> {
     if(!/^[\w:-]+$/.test(name)||!this.config.execution.allowedScripts.includes(name)) throw new Error(`Script is not allowed: ${name}`);
+    const tc=analysis?.toolchain,argv=tc?.commands[name];
+    if(argv?.length) return this.run(worktree,argv[0]!,argv.slice(1));
+    if(tc&&tc.language!=='Node') throw new Error(`The ${tc.language} toolchain has no ${name} command`);
     return this.run(worktree,manager,['run',name]);
   }
 }

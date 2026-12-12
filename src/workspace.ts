@@ -57,7 +57,8 @@ export async function startServices(root:string,job:Job,config:Config,store:Stor
       await copyFile(example,target); prepared.push(rel);
     }
     if(prepared.length) await store.event(job.id,'env.prepared',{paths:prepared});
-    const script=['db:migrate','migrate','db:push'].find(s=>a!.scripts[s]);
+    // Migrations are package scripts: Node only (toolchain scripts are build/test/lint display strings, not runnable names).
+    const script=!a!.toolchain||a!.toolchain.language==='Node'?['db:migrate','migrate','db:push'].find(s=>a!.scripts[s]):undefined;
     if(script){
       const r=await runCommand(a!.packageManager,['run',script],root,{timeoutMs:config.limits.commandMs,maxOutputBytes:config.limits.maxOutputBytes,env:commandEnv(config)}).catch(e=>({code:-1,stdout:'',stderr:String(e)}));
       await store.event(job.id,'services.migrate',{script,code:r.code,output:trim(`${r.stdout}\n${r.stderr}`)});

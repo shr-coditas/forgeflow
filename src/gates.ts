@@ -41,11 +41,15 @@ export class QualityGates {
       const script=scriptName(requested);
       const cached=scriptEvidence.get(script);if(cached)return cached;
       if(!job.analysis!.scripts[script])return {passed:false,evidence:`Mandatory script ${script} is missing`};
-      const r=await this.executor.script(job.worktree!,job.analysis!.packageManager,script);
+      const tc=job.analysis!.toolchain;
+      const r=await this.executor.script(job.worktree!,job.analysis!.packageManager,script,job.analysis);
       await this.store.event(job.id,'gate.command',{script,...r});
       const output=`${r.stdout}\n${r.stderr}`;
       const emptyTests=script.startsWith('test')&&/(?:# tests 0\b|No tests found|0 passing\b|Tests\s+0\b)/i.test(output);
-      const result={passed:r.code===0&&!emptyTests,evidence:`exit=${r.code}; timeout=${r.timedOut}; outputLimited=${r.outputLimited}${emptyTests?'; no tests executed':''}\n${output.slice(-14000)}`};
+      // Toolchain exit codes that mean "no tests collected" (pytest 5) pass, with that stated in the evidence.
+      const accepted=r.code!==0&&!r.timedOut&&!r.outputLimited&&(tc?.okExitCodes?.[script]??[]).includes(r.code);
+      const notes=(tc?.notes??[]).filter(n=>n.startsWith(`${script}:`)).map(n=>`; note: ${n.slice(script.length+1).trim()}`).join('');
+      const result={passed:(r.code===0||accepted)&&!emptyTests,evidence:`exit=${r.code}; timeout=${r.timedOut}; outputLimited=${r.outputLimited}${emptyTests?'; no tests executed':''}${accepted?`; exit ${r.code} means no tests were collected (${tc!.testFramework??tc!.language}); counted as pass`:''}${notes}\n${output.slice(-14000)}`};
       scriptEvidence.set(script,result);return result;
     };
     for(const script of ['build','test'])await add(script,()=>checkScript(script));

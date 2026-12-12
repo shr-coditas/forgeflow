@@ -27,24 +27,29 @@ export function isSensitive(path: string): boolean {
   return /(^|\/)(\.git|\.env(?:\..*)?|\.npmrc|\.yarnrc(?:\.yml)?|\.aws|\.ssh|\.factory|node_modules)(\/|$)/i.test(path.replaceAll('\\','/')) || /\.(pem|key|p12|pfx)$/i.test(path);
 }
 const ManifestOrConfig = /(^|\/)(package\.json|[^/]*lock[^/]*|tsconfig[^/]*\.json|eslint[^/]*|\.eslintrc[^/]*|vite[^/]*config\.[^/]+|vitest[^/]*|jest[^/]*|AGENTS\.md)$/i;
+// Manifests, locks and verification config of other ecosystems (Python, Go, Rust, JVM, .NET, Ruby, PHP, Elixir, Dart, C/C++, Swift, task runners).
+const OtherManifestOrConfig = /(^|\/)(requirements[^/]*\.txt|pyproject\.toml|setup\.(py|cfg)|Pipfile|tox\.ini|pytest\.ini|conftest\.py|\.flake8|\.?ruff\.toml|mypy\.ini|\.pylintrc|go\.(mod|sum|work)|Cargo\.toml|\.?rustfmt\.toml|clippy\.toml|\.golangci\.ya?ml|pom\.xml|(build|settings)\.gradle(\.kts)?|gradle\.properties|gradle-wrapper\.[^/]+|gradlew[^/]*|mvnw[^/]*|[^/]+\.(csproj|fsproj|vbproj|sln|sbt|cmake)|Directory\.(Build|Packages)\.(props|targets)|global\.json|nuget\.config|Gemfile|\.rubocop[^/]*\.yml|\.rspec|composer\.json|php(unit|cs)\.xml(\.dist)?|mix\.exs|\.formatter\.exs|pubspec\.yaml|analysis_options\.yaml|CMakeLists\.txt|(GNU)?makefile|justfile|Taskfile\.ya?ml|Package\.(swift|resolved))$/i;
+// Test sources named by convention outside test directories (case-sensitive suffixes: FooTest.java, not Contest.java).
+const TestFile = /(^|\/)(test_[^/]+\.py|[^/]+_test\.(py|go|rb|exs|dart)|[^/]+_spec\.rb|[^/]+Tests?\.(java|kt|cs|fs|php|scala|swift)|[^/]+Spec\.(scala|kt|groovy))$/;
+const TestSource = /\.([cm]?[jt]sx?|py|go|rs|java|kt|groovy|cs|fs|rb|php|exs?|dart|scala|swift|c|cc|cpp|cxx|h|hh|hpp)$/i;
 export function isProtected(path: string): boolean {
   const p = path.replaceAll('\\','/');
   return isSensitive(p) || /(^|\/)(__tests__|tests?|specs?|fixtures?|\.github|coverage)(\/|$)/i.test(p)
     || /(^|\/)([^/]+\.)?(test|spec)\.[^/]+$/i.test(p)
-    || ManifestOrConfig.test(p);
+    || ManifestOrConfig.test(p) || OtherManifestOrConfig.test(p) || TestFile.test(p);
 }
-/** A JS/TS test source file (*.test.*, *.spec.*, or under test/tests/__tests__); never a manifest, lockfile, config, fixture or CI file. */
+/** A test source file (*.test.*, *.spec.*, test_*.py, *_test.go, FooTest.java, ... or under test/tests/__tests__); never a manifest, lockfile, config (conftest.py), fixture or CI file. */
 export function isTestPath(path: string): boolean {
   const p = path.replaceAll('\\','/');
-  if (isSensitive(p) || ManifestOrConfig.test(p) || /(^|\/)(fixtures?|\.github|coverage)(\/|$)/i.test(p) || !/\.[cm]?[jt]sx?$/i.test(p)) return false;
-  return /(^|\/)(__tests__|tests?)\//i.test(p) || /(^|\/)[^/]+\.(test|spec)\.[^/]+$/i.test(p);
+  if (isSensitive(p) || ManifestOrConfig.test(p) || OtherManifestOrConfig.test(p) || /(^|\/)(fixtures?|\.github|coverage)(\/|$)/i.test(p) || !TestSource.test(p)) return false;
+  return /(^|\/)(__tests__|tests?|specs?)\//i.test(p) || /(^|\/)[^/]+\.(test|spec)\.[^/]+$/i.test(p) || TestFile.test(p);
 }
 /**
  * Write target for the test author: a test file that did not exist at baseline (case-insensitive),
  * with every safePath guard except the test-path write protection (traversal, aliases, symlinks, sensitive).
  */
 export async function safeNewTestPath(root: string, path: string, baseline: readonly string[]): Promise<string> {
-  if (!isTestPath(path)) throw new Error(`Not a new test file path (*.test.*, *.spec.* or under test/, tests/, __tests__/; no configs or fixtures): ${path}`);
+  if (!isTestPath(path)) throw new Error(`Not a new test file path (*.test.*, *.spec.*, test_*.py, *_test.py, *_test.go, *_spec.rb, *_test.rb, *Test.java, *Tests.cs, *Test.php, *_test.exs, *_test.dart, *Spec.scala, or under test/, tests/, spec/, __tests__/; no configs or fixtures): ${path}`);
   const lower = path.toLowerCase();
   if (baseline.some(b => b.toLowerCase() === lower)) throw new Error(`Existing test files are read-only: ${path}`);
   return safePath(root, path);
@@ -69,7 +74,7 @@ export async function safePath(root: string, path: string, write = false): Promi
   return target;
 }
 
-/** Models often write a full command ("npm run build", "pnpm test") where a package script name is expected. */
+/** Models often write a full command ("npm run build", "pnpm test") where a verification script name is expected. */
 export function scriptName(value: string): string {
   return value.trim().replace(/^(?:npm|pnpm|yarn)\s+(?:run\s+)?/, '').trim();
 }

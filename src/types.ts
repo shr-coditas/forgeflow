@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { Commands } from './toolchain.js';
 
 export const Id = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}$/);
 export const Status = z.enum(['queued', 'running', 'paused', 'failed', 'done']);
@@ -36,6 +37,8 @@ export const JobInput = z.object({
   baseBranch: z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9/_.-]*$/).default('main'),
   acceptance: z.array(Criterion).max(40).default([]),
   push: z.boolean().default(false),
+  // Verification command overrides (any language, Node included); simple command lines, no shell operators.
+  commands: Commands.optional(),
 }).strict();
 export type JobInput = z.infer<typeof JobInput>;
 export interface Usage { input: number | null; output: number | null; total: number | null; }
@@ -43,12 +46,19 @@ export interface UsageRecord extends Usage { role: string; model: string; at: st
 export interface GateResult { name: string; passed: boolean; durationMs: number; evidence: string; }
 export interface RepoAnalysis {
   head: string; cacheKey: string; files: string[]; scripts: Record<string, string>;
-  packageManager: 'npm' | 'pnpm' | 'yarn'; stack: string[]; context: Record<string, string>;
+  /** npm, pnpm or yarn for Node; the toolchain manager (pip, go, cargo, maven, ...) otherwise. */
+  packageManager: 'npm' | 'pnpm' | 'yarn' | (string & {}); stack: string[]; context: Record<string, string>;
   protectedHashes: Record<string, string>; manifest: string; warnings: string[];
   /** pnpm/npm workspace packages (path of the package directory, '' never used for root). */
   workspaces?: { path: string; name?: string; scripts: Record<string, string>; dependencies: string[] }[];
   /** docker compose file at repo root, if any. */
   composeFile?: string;
+  /** Non-Node toolchain or job command overrides: argv per verification script name (see toolchain.ts). */
+  toolchain?: RepoToolchain;
+}
+export interface RepoToolchain {
+  language: string; manager: string; commands: Record<string, string[]>; install?: string[][];
+  testFramework?: string; venv?: string; okExitCodes?: Record<string, number[]>; notes?: string[]; ignore?: string[]; problem?: string;
 }
 export interface IssueRef { number: number; title: string; url: string; state: 'change' | 'follow-up' | 'initial'; changeId?: string; receivedAt: string; }
 export interface Job {

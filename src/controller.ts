@@ -14,18 +14,22 @@ import { analyzeRepository, commitTask, git, installDependencies, integrate, pre
 import { nextReadyTask } from './scheduler.js';
 import { loadUiKnowledge, startServices } from './workspace.js';
 import { deliveryOnlyChange, writeDelivery } from './delivery.js';
+import { LogPublisher } from './logPublisher.js';
 import { GithubClient, IssueWatcher, gitAuthArgs, issueRequirement, parseRepoSlug, resolveGithubToken, type GithubIssue } from './github.js';
 import { errorText, now, redact, safePath } from './util.js';
+import { COMMANDS_QUESTION, commandsQuestion, parseCommandsAnswer } from './toolchain.js';
 
 export class Controller {
   readonly store:Store;readonly model:ModelClient;readonly executor:Executor;readonly agents:Agents;readonly gates:QualityGates;readonly reporter:Reporter;
   readonly jobs=new Map<string,Job>();readonly running=new Map<string,Promise<void>>();
   private heartbeats=new Map<string,()=>void>();
   private watchers=new Map<string,()=>void>();
+  private logTimers=new Map<string,()=>void>();
+  readonly logs:LogPublisher;
   constructor(readonly config:Config){
     const secrets=[config.model.keyEnv,config.reporting.keyEnv,config.controlKeyEnv].map(name=>process.env[name]).filter((v):v is string=>Boolean(v));
     this.store=new Store(config.dataDir,secrets);this.model=new ModelClient(config,this.store);this.executor=new Executor(config);
-    this.agents=new Agents(config,this.store,this.model,this.executor);this.gates=new QualityGates(config,this.store,this.executor);this.reporter=new Reporter(config,this.store);
+    this.agents=new Agents(config,this.store,this.model,this.executor);this.gates=new QualityGates(config,this.store,this.executor);this.reporter=new Reporter(config,this.store);this.logs=new LogPublisher(config,this.store);
   }
   async recover():Promise<void>{
     for(const job of await this.store.list()){
@@ -49,12 +53,14 @@ export class Controller {
   private stopHeartbeat(job:Job):void{this.heartbeats.get(job.id)?.();this.heartbeats.delete(job.id);}
   async phase(job:Job,phase:string):Promise<void>{job.phase=phase;await this.store.save(job);await this.store.event(job.id,'job.phase',{phase,revision:job.revision});
     // Organizer spec: report immediately on stage change, never let reporting fail the job.
-    void this.reporter.heartbeat(job).catch(error=>this.store.event(job.id,'heartbeat.error',{error:errorText(error)}));}
+    void this.reporter.heartbeat(job).catch(error=>this.store.event(job.id,'heartbeat.error',{error:errorText(error)}));
+    if(job.repositoryPath)void this.logs.publish(job,`phase ${phase}`);}
   async pause(id:string):Promise<void>{const job=await this.get(id);if(job.status==='done'||job.phase==='integrating')throw new Error('Job cannot be paused during or after integration');job.pauseRequested=true;job.humanInterventions++;await this.store.save(job);if(!this.running.has(id))await this.pauseFor(job,[]);}
   private async pauseFor(job:Job,questions:string[]):Promise<void>{
     job.status='paused';job.phase='awaiting-input';
     for(const question of questions)if(!job.clarifications.some(q=>q.question===question&&!q.answer))job.clarifications.push({question});
     await this.store.save(job);await this.store.event(job.id,'job.paused',{questions});await this.reporter.question(job,questions);await this.reporter.heartbeat(job);
+    if(job.repositoryPath)await this.logs.publish(job,'paused: waiting for a human answer',true);
   }
   async resume(id:string,answers:Record<string,string>={}):Promise<void>{
     const job=await this.get(id);if(this.running.has(id))throw new Error('Job is already running');if(job.status==='done')throw new Error('Job is complete');
@@ -80,7 +86,7 @@ export class Controller {
   private async pendingChanges(job:Job):Promise<void>{
     for(const change of job.changes.filter(c=>c.state==='pending')){
       await this.phase(job,'change-planning');await this.agents.change(job,change.requirement);change.state='applied';
-      await this.store.save(job);await this.store.event(job.id,'change.applied',{changeId:change.id,revision:job.revision,tasks:job.tasks.map(t=>({id:t.id,state:t.state}))});
+      await this.store.save(job);void this.logs.publish(job,`change ${change.id} applied`,true);await this.store.event(job.id,'change.applied',{changeId:change.id,revision:job.revision,tasks:job.tasks.map(t=>({id:t.id,state:t.state}))});
       const questions=job.specification!.questions.filter(q=>!job.clarifications.some(c=>c.question===q&&c.answer));
       if(questions.length)throw new ClarificationNeeded(questions.join('\n'));
     }
@@ -120,7 +126,7 @@ export class Controller {
     await this.store.save(job);
   }
   private async execute(id:string):Promise<void>{
-    try{await this.executeInner(id);}finally{this.watchers.get(id)?.();this.watchers.delete(id);}
+    try{await this.executeInner(id);}finally{this.watchers.get(id)?.();this.watchers.delete(id);this.logTimers.get(id)?.();this.logTimers.delete(id);}
   }
   /** Repository slug from the job input URL or the local clone's origin remote. */
   async repoSlug(job:Job):Promise<string|undefined>{
@@ -164,12 +170,22 @@ export class Controller {
       }else{
         if(!job.capabilitiesVerified){await this.phase(job,'model-probe');await this.model.probe(job);job.capabilitiesVerified=true;await this.store.save(job);}
         await this.phase(job,'repository-analysis');await prepareRepository(job,this.config,this.store);
+        if(!this.logTimers.has(job.id)){this.logTimers.set(job.id,this.logs.start(job));void this.logs.publish(job,'started',true);}
         job.analysis??=await analyzeRepository(job,this.config,this.store);await this.store.save(job);
-        const missing=['build','test'].filter(s=>!job.analysis!.scripts[s]);
+        let missing=['build','test'].filter(s=>!job.analysis!.scripts[s]);
+        const lang=()=>job.analysis!.toolchain?.language??job.analysis!.stack.find(s=>s.startsWith('language:'))?.slice(9);
+        // No usable toolchain: a human answered the commands question with "build: ...; test: ..." pairs.
+        const asked=job.clarifications.findLast(c=>c.question.startsWith(COMMANDS_QUESTION));
+        if(missing.length&&asked?.answer){
+          let commands;
+          try{commands=parseCommandsAnswer(asked.answer,job.input.commands);}catch(error){throw new ClarificationNeeded(commandsQuestion(lang()??'unknown',job.analysis.toolchain?.problem,errorText(error)));}
+          job.input.commands=commands;job.analysis=await analyzeRepository(job,this.config,this.store);await this.store.save(job);await this.store.event(job.id,'commands.supplied',{commands});
+          missing=['build','test'].filter(s=>!job.analysis!.scripts[s]);
+        }
         if(missing.length){
-          const lang=job.analysis.stack.find(s=>s.startsWith('language:'))?.slice(9);
-          throw new ClarificationNeeded(lang
-            ?`This repository has no package.json (detected: ${lang} project), so there are no build/test scripts the factory can use as quality gates. The factory delivers Node.js/TypeScript work (Fastify, React, Vitest) and never ships unverified code. Please either (a) point the job at a Node.js repository or branch that has build and test scripts, or (b) add a package.json with build and test scripts to the target branch, then resume.`
+          const language=lang();
+          throw new ClarificationNeeded(language
+            ?commandsQuestion(language,job.analysis.toolchain?.problem)
             :`Repository lacks mandatory ${missing.join(', ')} scripts. Provide a repository with valid verification scripts; existing tests and manifests cannot be weakened or rewritten by the developer.`);
         }
         if(!job.dependenciesInstalled){await this.phase(job,'dependencies');await installDependencies(job,this.config,this.store,this.executor);job.dependenciesInstalled=true;await this.store.save(job);}
@@ -221,10 +237,10 @@ export class Controller {
           job.phase='integrating';await this.phase(job,'integrating');await integrate(job,this.store,gitAuthArgs(await resolveGithubToken(this.config)));break;
         }
       }
-      job.status='done';job.phase='complete';job.endedAt=now();await this.store.save(job);await this.store.event(job.id,'job.completed',{commit:job.integratedCommit});await this.reporter.heartbeat(job);this.stopHeartbeat(job);
+      job.status='done';job.phase='complete';job.endedAt=now();await this.store.save(job);await this.store.event(job.id,'job.completed',{commit:job.integratedCommit});await this.reporter.heartbeat(job);await this.logs.publish(job,'done',true);this.stopHeartbeat(job);
     }catch(error){
       if(error instanceof ClarificationNeeded){await this.pauseFor(job,[error.message]);return;}
-      job.status='failed';job.phase='failed';job.error=redact(errorText(error),this.store.secrets);job.endedAt=now();await this.store.save(job);await this.store.event(job.id,'job.failed',{error:job.error});await this.reporter.heartbeat(job);this.stopHeartbeat(job);
+      job.status='failed';job.phase='failed';job.error=redact(errorText(error),this.store.secrets);job.endedAt=now();await this.store.save(job);await this.store.event(job.id,'job.failed',{error:job.error});await this.reporter.heartbeat(job);if(job.repositoryPath)await this.logs.publish(job,'failed',true);this.stopHeartbeat(job);
     }
   }
   async probe():Promise<Job>{

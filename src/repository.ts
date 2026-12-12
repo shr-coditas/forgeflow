@@ -9,11 +9,15 @@ import { runCommand, Executor } from './process.js';
 import { gitAuthArgs, resolveGithubToken } from './github.js';
 import { atomicJson, hash, isProtected, isSensitive, isTestPath, readJson, safePath } from './util.js';
 import { envFilePath, findComposeFile, parseWorkspaceGlobs, workspacePackageManifests } from './workspace.js';
+import { EXCLUDE_FILE, displayCommand, guessLanguage, withToolchain } from './toolchain.js';
 
 const Manifest=z.object({name:z.string().optional(),scripts:z.record(z.string(),z.string()).default({}),dependencies:z.record(z.string(),z.string()).default({}),devDependencies:z.record(z.string(),z.string()).default({}),packageManager:z.string().optional(),workspaces:z.union([z.array(z.string()),z.object({packages:z.array(z.string()).default([])}).passthrough()]).optional().catch(undefined)}).passthrough();
 
 export async function git(cwd:string,...args:string[]):Promise<string> {
-  const r=await runCommand('git',['-c','core.hooksPath=/dev/null','-c','core.autocrlf=false',...args],cwd,{timeoutMs:120000,maxOutputBytes:2000000});
+  // Non-Node toolchains write build output into the worktree (target/, *.egg-info/, generated lockfiles); their
+  // per-job exclude list sits next to the worktree and is absent for Node jobs and the target repository.
+  const exclude=join(dirname(cwd),EXCLUDE_FILE),extra=existsSync(exclude)?['-c',`core.excludesFile=${exclude}`]:[];
+  const r=await runCommand('git',['-c','core.hooksPath=/dev/null','-c','core.autocrlf=false',...extra,...args],cwd,{timeoutMs:120000,maxOutputBytes:2000000});
   if(r.code!==0) throw new Error(`Git ${args[0]} failed: ${r.stderr||r.stdout}`);
   return r.stdout.trim();
 }
@@ -56,9 +60,11 @@ export async function prepareRepository(job:Job,config:Config,store:Store):Promi
 export async function analyzeRepository(job:Job,config:Config,store:Store):Promise<RepoAnalysis> {
   const root=job.worktree!;
   const head=await git(root,'rev-parse','HEAD');
-  const cacheKey=hash(`${head}:analysis-v4`),cachePath=join(config.dataDir,'cache',`${cacheKey}.json`);
+  const cacheKey=hash(`${head}:analysis-v5`),cachePath=join(config.dataDir,'cache',`${cacheKey}.json`);
+  // The cache holds the job-independent analysis; toolchain paths (venv, build dirs) and job command overrides are applied per job.
   if(existsSync(cachePath)){
-    const cached=await readJson<RepoAnalysis>(cachePath); await store.event(job.id,'analysis.cache_hit',{cacheKey}); return cached;
+    const cached=await readJson<RepoAnalysis>(cachePath); await store.event(job.id,'analysis.cache_hit',{cacheKey});
+    const result=await withToolchain(cached,root,job.input.commands); if(result!==cached) await store.artifact(job.id,'analysis.json',result); return result;
   }
   const tracked=(await git(root,'ls-files','-z')).split('\0').filter(Boolean);
   if(tracked.length>25000) throw new Error('Repository exceeds 25,000 tracked file limit');
@@ -98,15 +104,26 @@ export async function analyzeRepository(job:Job,config:Config,store:Store):Promi
     protectedHashes[p]=hash(await readFile(full));
   }
   const warnings:string[]=[];
-  if(manifest==='{}'){const lang=files.some(f=>/(^|\/)(requirements[^/]*\.txt|pyproject\.toml|setup\.py|Pipfile)$/.test(f)||f.endsWith('.py'))?'Python':files.some(f=>f.endsWith('go.mod'))?'Go':files.some(f=>/(^|\/)(pom\.xml|build\.gradle)$/.test(f))?'Java':'unknown';warnings.push(`No package.json: this is a ${lang} repository, not a Node.js project`);stack.push(`language:${lang}`);}
+  if(manifest==='{}'){const lang=guessLanguage(files);warnings.push(`No package.json: this is a ${lang} repository, not a Node.js project`);stack.push(`language:${lang}`);}
   for(const required of ['build','test']) if(!pkg.scripts[required]) warnings.push(`Mandatory ${required} script is absent; job will require clarification`);
   if(Object.keys(dependencies).some(p=>/sunset/i.test(p))&&!config.knowledgeFiles.length) warnings.push('Sunset UI detected: use repository examples; external API documentation is not configured');
   const result:RepoAnalysis={head,cacheKey,files,scripts:pkg.scripts,packageManager,stack,context,protectedHashes,manifest,warnings,...workspaces.length?{workspaces}:{},...composeFile?{composeFile}:{}};
-  await atomicJson(cachePath,result); await store.artifact(job.id,'analysis.json',result); return result;
+  await atomicJson(cachePath,result); const applied=await withToolchain(result,root,job.input.commands); await store.artifact(job.id,'analysis.json',applied); return applied;
 }
 export async function installDependencies(job:Job,config:Config,store:Store,executor:Executor):Promise<void> {
   if(!config.execution.installDependencies) return;
-  const a=job.analysis!,manager=a.packageManager;
+  const a=job.analysis!,manager=a.packageManager,tc=a.toolchain;
+  if(tc&&(tc.language!=='Node'||tc.install)){
+    // Toolchain install steps (venv, pip, go mod download, ...) or a job install override; each step is one event.
+    for(const step of tc.install??[]){
+      const jobDir=dirname(job.worktree!),fallback=step.includes('.[dev]')?step.map(x=>x==='.[dev]'?'.':x):undefined;
+      let ran=step,r=await executor.run(job.worktree!,ran[0]!,ran.slice(1),true);
+      if(r.code!==0&&fallback){await store.event(job.id,'dependencies.install',{command:displayCommand(ran,tc,jobDir),...r});ran=fallback;r=await executor.run(job.worktree!,ran[0]!,ran.slice(1),true);}
+      await store.event(job.id,'dependencies.install',{command:displayCommand(ran,tc,jobDir),...r});
+      if(r.code!==0) throw new Error('Dependency installation failed; see event log');
+    }
+    return;
+  }
   const args=manager==='npm'?[a.files.includes('package-lock.json')?'ci':'install','--no-audit','--no-fund']:manager==='pnpm'?(a.files.includes('pnpm-lock.yaml')?['install','--frozen-lockfile']:['install']):['install','--immutable'];
   if(!config.execution.allowInstallScripts) args.push('--ignore-scripts');
   if(manager==='npm'&&!a.files.includes('package-lock.json'))args.push('--package-lock=false');

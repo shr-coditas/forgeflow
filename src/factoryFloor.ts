@@ -40,11 +40,32 @@ export function statusFor(job: Job): 'working' | 'blocked' | 'waiting_on_human' 
   }
 }
 
+/** Counts from runner-specific summaries (cargo, dotnet, Maven Surefire, pytest, go test); undefined when none match. */
+export function toolchainCounts(text: string): { passed: number; failed: number } | undefined {
+  const sum = (ms: RegExpMatchArray[], p: (m: RegExpMatchArray) => number, f: (m: RegExpMatchArray) => number) => ({ passed: ms.reduce((n, m) => n + p(m), 0), failed: ms.reduce((n, m) => n + f(m), 0) });
+  const cargo = [...text.matchAll(/test result: \w+\. (\d+) passed; (\d+) failed/g)];
+  if (cargo.length) return sum(cargo, m => Number(m[1]), m => Number(m[2]));
+  const dotnet = [...text.matchAll(/Failed:\s*(\d+),\s*Passed:\s*(\d+)/g)];
+  if (dotnet.length) return sum(dotnet, m => Number(m[2]), m => Number(m[1]));
+  const dotnetOld = [...text.matchAll(/Passed:\s*(\d+)[,.]\s*Failed:\s*(\d+)/g)];
+  if (dotnetOld.length) return sum(dotnetOld, m => Number(m[1]), m => Number(m[2]));
+  // Surefire prints per-class lines and then the overall summary: the last line is the total.
+  const surefire = [...text.matchAll(/Tests run:\s*(\d+),\s*Failures:\s*(\d+),\s*Errors:\s*(\d+)(?:,\s*Skipped:\s*(\d+))?/g)].at(-1);
+  if (surefire) { const [run, fail, err, skip] = [1, 2, 3, 4].map(i => Number(surefire[i] ?? 0)) as [number, number, number, number]; return { passed: run - fail - err - skip, failed: fail + err }; }
+  const pytest = /(?:^|\n)=*\s*((?:\d+ (?:passed|failed|errors?|skipped|deselected|xfailed|xpassed|warnings?)(?:, )?)+) in [\d.]+s/.exec(text);
+  if (pytest) { const n = (w: string) => Number(new RegExp(`(\\d+) ${w}`).exec(pytest[1]!)?.[1] ?? 0); return { passed: n('passed'), failed: n('failed') + n('errors?') }; }
+  const goOk = text.match(/^ok\s+\S+\s+(?:[\d.]+m?s|\(cached\))/gm)?.length ?? 0, goFail = text.match(/^\s*--- FAIL:/gm)?.length ?? 0;
+  if (goOk || goFail) return { passed: goOk, failed: goFail };
+  return undefined;
+}
+
 /** Best-effort test counts from the latest test gate output, falling back to gate pass/fail counts. */
 export function testCounts(job: Job): { passed: number; failed: number } {
   const testGates = job.gates.filter(g => g.name.startsWith('test'));
   let passed = 0, failed = 0, parsed = false;
   for (const gate of testGates) {
+    const specific = toolchainCounts(gate.evidence);
+    if (specific) { passed += specific.passed; failed += specific.failed; parsed = true; continue; }
     const p = /(?:^|\s|#\s*)pass(?:ed)?\s+(\d+)|(\d+)\s+pass(?:ed|ing)?\b/i.exec(gate.evidence);
     const f = /(?:^|\s|#\s*)fail(?:ed)?\s+(\d+)|(\d+)\s+fail(?:ed|ing)?\b/i.exec(gate.evidence);
     if (p) { passed += Number(p[1] ?? p[2]); parsed = true; }
