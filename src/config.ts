@@ -18,6 +18,8 @@ export const ConfigSchema = z.object({
     structuredOutput: z.enum(['json-schema', 'json-object', 'prompt']).default('prompt'),
     nativeTools: z.boolean().default(false), requireUsage: z.boolean().default(true),
     maxOutputTokens: z.number().int().min(64).max(32768).default(4096),
+    /** Provider-specific request fields merged into every chat request, e.g. {"reasoning":{"enabled":false}} for OpenRouter. */
+    extraBody: z.record(z.string(), z.unknown()).optional(),
     timeoutMs: z.number().int().min(100).max(300000).default(90000),
   }).strict(),
   limits: z.object({
@@ -90,11 +92,18 @@ export function assertOpenWeight(model: string): void {
 export function applyModelOverrides(c: Config, env: Record<string, string | undefined>): void {
   const url = env.FACTORY_MODEL_URL?.trim(), model = env.FACTORY_MODEL?.trim(), reviewer = env.FACTORY_REVIEWER_MODEL?.trim();
   // FACTORY_MODEL_KEY_ENV names the variable holding the key, so several provider keys can live in .env side by side.
+  // FACTORY_REPORTING=off keeps everything local: heartbeats are written to the job folder, nothing is sent to the board.
+  if (/^(off|false|0|no)$/i.test(env.FACTORY_REPORTING?.trim() ?? '')) { delete c.reporting.endpoint; delete c.reporting.questionEndpoint; }
+  const extra = env.FACTORY_MODEL_EXTRA_BODY?.trim();
+  if (extra) c.model.extraBody = z.record(z.string(), z.unknown()).parse(JSON.parse(extra));
   const keyEnv = env.FACTORY_MODEL_KEY_ENV?.trim();
   if (keyEnv) c.model.keyEnv = keyEnv;
   if (url) c.model.endpoint = HttpUrl.parse(url);
   if (model) { c.model.model = model; if (!c.model.approvedOpenWeightModels.includes(model)) c.model.approvedOpenWeightModels.push(model); }
   if (reviewer) { c.model.reviewerModel = reviewer; if (!c.model.approvedOpenWeightModels.includes(reviewer)) c.model.approvedOpenWeightModels.push(reviewer); }
   if (c.model.protocol === 'openai-chat' && !/\/chat\/completions\/?$/.test(c.model.endpoint)) c.model.endpoint = c.model.endpoint.replace(/\/+$/, '') + '/chat/completions';
+  // OpenRouter reasoning models spend the output budget on hidden reasoning and can return empty content;
+  // the factory asks for short structured answers, so reasoning is off unless configured otherwise.
+  if (!c.model.extraBody && /openrouter\.ai/i.test(c.model.endpoint)) c.model.extraBody = { reasoning: { enabled: false } };
   for (const m of [c.model.model, c.model.reviewerModel].filter((v): v is string => Boolean(v))) assertOpenWeight(m);
 }

@@ -86,6 +86,19 @@ export async function prepareEnvFiles(root:string,job:Job,store:Store):Promise<s
   if(missing.length) await store.event(job.id,'env.missing',{paths:missing,note:'referenced env_file without an .env.example; compose may fail'});
   return prepared;
 }
+/**
+ * Compose projects the factory started for earlier jobs (named after their worktree, job-xxxxxxxx-xxx) keep host ports
+ * such as 5432 bound after those jobs end. Stop them (volumes kept) so this job's services can bind the same ports.
+ */
+async function stopStaleFactoryProjects(current:string,root:string,env:NodeJS.ProcessEnv,job:Job,store:Store):Promise<void>{
+  const ls=await runCommand('docker',['compose','ls','--format','json'],root,{timeoutMs:30000,env}).catch(()=>null);
+  if(!ls||ls.code!==0)return;
+  let projects:{Name?:string}[]=[];try{projects=JSON.parse(ls.stdout||'[]') as {Name?:string}[];}catch{return;}
+  for(const name of projects.map(p=>p.Name??'').filter(n=>/^job-[0-9a-f]{8}-[0-9a-f]{3}$/.test(n)&&n!==current)){
+    const down=await runCommand('docker',['compose','-p',name,'stop'],root,{timeoutMs:120000,env}).catch(()=>null);
+    await store.event(job.id,'services.stale_stopped',{project:name,code:down?.code??-1});
+  }
+}
 /** Start docker compose services (e.g. PostgreSQL), prepare git-ignored .env files from .env.example and run the root migrate script. Never throws: failing tests surface problems at the gates. */
 export async function startServices(root:string,job:Job,config:Config,store:Store):Promise<void> {
   try{
@@ -100,6 +113,7 @@ export async function startServices(root:string,job:Job,config:Config,store:Stor
     // the base commit are not what the gates verify, and building them is slow. All services when none is image-only.
     const services=composeServices(await readFile(await safePath(root,file),'utf8').catch(()=>'')),infra=services.filter(s=>s.image&&!s.build&&!s.profiles).map(s=>s.name);
     const selected=infra.length&&infra.length<services.filter(s=>!s.profiles).length?infra:[];
+    await stopStaleFactoryProjects(project,root,env,job,store);
     const up=await runCommand('docker',['compose','-p',project,'-f',file,'up','-d','--wait',...selected],root,{timeoutMs:300000,maxOutputBytes:200000,env});
     // `--wait` reports one-shot services (e.g. a bucket-creating job) that exited 0 as a failure; that is success.
     const text=`${up.stdout}\n${up.stderr}`,ok=up.code===0||(!up.timedOut&&/exited \(0\)/.test(text)&&!/exited \([1-9]|unhealthy|error/i.test(text));

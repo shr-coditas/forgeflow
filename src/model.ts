@@ -50,6 +50,7 @@ export class ModelClient {
       if(c.structuredOutput==='json-object') body.format='json';
       if(c.structuredOutput==='json-schema'&&schema) body.format=schema;
     }
+    if(c.protocol==='openai-chat'&&c.extraBody)Object.assign(body,c.extraBody);
     if(toolProbe) body.tools=[{type:'function',function:{name:'probe_echo',description:'Return the probe marker',parameters:{type:'object',properties:{marker:{type:'string'}},required:['marker'],additionalProperties:false}}}];
     job.modelCalls++; await this.store.save(job);
     const start=Date.now();
@@ -70,6 +71,7 @@ export class ModelClient {
       ? z.object({choices:z.array(z.object({message:z.object({content:z.string().nullable().optional(),tool_calls:z.unknown().optional()}).passthrough()})).min(1)}).parse(data).choices[0]!.message
       : z.object({message:z.object({content:z.string().optional(),tool_calls:z.unknown().optional()}).passthrough()}).parse(data).message;
     const content=message.content??'';
+    if(!content.trim()&&!message.tool_calls)throw new Error(`Model returned no answer text (output budget used: ${usage.output??'unknown'} tokens; hidden reasoning may have consumed it)`);
     if(degenerateOutput(content))throw new Error(`Model output degenerate (provider fault): ${content.slice(0,40)}…`);
     await this.store.prompt(job.id,{call:job.modelCalls,role,model,at:now(),durationMs:Date.now()-start,usage,messages,response:content,toolCalls:message.tool_calls});
     return {content,toolCalls:message.tool_calls,usage};

@@ -1,15 +1,36 @@
 import { spawn } from 'node:child_process';
-import { existsSync } from 'node:fs';
-import { dirname, isAbsolute, join } from 'node:path';
+import { chmodSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { delimiter, dirname, isAbsolute, join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import type { Config } from './config.js';
 import type { RepoAnalysis } from './types.js';
 
 export interface CommandResult { code:number; stdout:string; stderr:string; durationMs:number; timedOut:boolean; outputLimited:boolean; }
 export interface CommandOptions { timeoutMs?:number; maxOutputBytes?:number; env?:NodeJS.ProcessEnv; onKill?:()=>void; }
+let shimDir:string|null|undefined;
+/**
+ * Repository scripts often call `pnpm` themselves ("db:migrate": "pnpm --filter api migrate").
+ * When pnpm is not installed but corepack is, put a tiny pnpm shim that forwards to `corepack pnpm` first on PATH.
+ */
+function pnpmShimDir():string|null {
+  if(shimDir!==undefined)return shimDir;
+  const dirs=(process.env.PATH??process.env.Path??'').split(delimiter).filter(Boolean);
+  const has=(name:string)=>dirs.some(d=>['','.cmd','.exe'].some(ext=>existsSync(join(d,name+ext))));
+  if(has('pnpm')||!has('corepack'))return shimDir=null;
+  const dir=join(tmpdir(),'forgeflow-shims');
+  try{
+    mkdirSync(dir,{recursive:true});
+    if(process.platform==='win32')writeFileSync(join(dir,'pnpm.cmd'),'@corepack pnpm %*\r\n');
+    else{writeFileSync(join(dir,'pnpm'),'#!/bin/sh\nexec corepack pnpm "$@"\n');chmodSync(join(dir,'pnpm'),0o755);}
+    return shimDir=dir;
+  }catch{return shimDir=null;}
+}
 export function cleanEnv(extra:NodeJS.ProcessEnv={}):NodeJS.ProcessEnv {
   const env:NodeJS.ProcessEnv={};
   for(const name of ['PATH','Path','SystemRoot','WINDIR','COMSPEC','ComSpec','PATHEXT','HOME','USERPROFILE','TEMP','TMP','TMPDIR','APPDATA','LOCALAPPDATA','PROGRAMFILES']) if(process.env[name]) env[name]=process.env[name];
+  const shim=pnpmShimDir();
+  if(shim)for(const key of ['PATH','Path'])if(env[key])env[key]=shim+delimiter+env[key];
   return {...env,CI:'true',NO_COLOR:'1',GIT_TERMINAL_PROMPT:'0',...extra};
 }
 /** Environment for repository commands: the allowlist plus config.execution.passEnv names (values from process.env) and COREPACK_HOME. */

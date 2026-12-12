@@ -1,4 +1,4 @@
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import type { Config } from './config.js';
@@ -7,6 +7,14 @@ import { Store } from './store.js';
 import { atomicJson, errorText, now, readJson, redact } from './util.js';
 import { heartbeatEvent, pipelineEvent, stageFor, type Stage } from './factoryFloor.js';
 
+/** Re-read one key from .env (only that key, only if the value changed). Returns true when a new value was loaded. */
+function reloadKey(name:string):boolean{
+  if(!existsSync('.env'))return false;
+  const line=readFileSync('.env','utf8').split(/\r?\n/).find(l=>l.startsWith(`${name}=`));
+  const value=line?.slice(name.length+1).trim().replace(/^(['"])(.*)\1$/,'$2');
+  if(!value||value===process.env[name])return false;
+  process.env[name]=value;return true;
+}
 interface Report { id:string; endpoint:string; body:unknown; attempts:number; createdAt:string; error?:string; }
 export function renderTemplate(value:unknown,context:Record<string,unknown>):unknown {
   if(typeof value==='string'){
@@ -108,7 +116,13 @@ export class Reporter {
   private async post(endpoint:string,id:string,payload:unknown):Promise<{ok:boolean;status:number;text:string}>{
     const headers:Record<string,string>={'Content-Type':'application/json','Idempotency-Key':id};
     const key=process.env[this.config.reporting.keyEnv];if(key)headers.Authorization=`Bearer ${key}`;
-    const response=await fetch(endpoint,{method:'POST',headers,body:redact(JSON.stringify(payload),this.store.secrets),signal:AbortSignal.timeout(this.config.reporting.timeoutMs)});
+    let response=await fetch(endpoint,{method:'POST',headers,body:redact(JSON.stringify(payload),this.store.secrets),signal:AbortSignal.timeout(this.config.reporting.timeoutMs)});
+    if(response.status===401&&reloadKey(this.config.reporting.keyEnv)){
+      // The team token was missing or replaced in .env while the server ran: pick it up without a restart.
+      await response.body?.cancel();
+      const fresh=process.env[this.config.reporting.keyEnv];if(fresh){headers.Authorization=`Bearer ${fresh}`;if(!this.store.secrets.includes(fresh))this.store.secrets.push(fresh);}
+      response=await fetch(endpoint,{method:'POST',headers,body:redact(JSON.stringify(payload),this.store.secrets),signal:AbortSignal.timeout(this.config.reporting.timeoutMs)});
+    }
     if(response.ok){await response.body?.cancel();return {ok:true,status:response.status,text:''};}
     const text=await response.text().catch(()=>'');
     return {ok:false,status:response.status,text:redact(text,this.store.secrets).slice(0,1000)};
