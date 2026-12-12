@@ -30,7 +30,8 @@ export async function runCommand(file:string,args:string[],cwd:string,options:Co
     if(!cli) throw new Error('Cannot locate npm-cli.js; start the factory with npm start');
     file=process.execPath; args=[cli,...args];
   }else if((file==='pnpm'||file==='yarn'||file==='corepack')&&process.platform==='win32'){
-    if(args.some(a=>!/^[-\w:./=]+$/.test(a))) throw new Error('Unsafe package manager argument');
+    // @ is allowed for registry scope flags (--@scope:registry=https://host/); cmd.exe treats it literally mid-argument.
+    if(args.some(a=>!/^[-\w:./=@]+$/.test(a))) throw new Error('Unsafe package manager argument');
     args=['/d','/s','/c',`${file}.cmd ${args.join(' ')}`]; file=process.env.ComSpec??'cmd.exe';
   }else if(process.platform==='win32'&&file!=='git'&&file!=='docker'&&winBatch(file)){
     // Batch shims (mvn.cmd, gradlew.bat, composer.bat, mix.bat, ...) only run through cmd.exe: same argument allowlist, plus \ for paths.
@@ -83,14 +84,17 @@ function spawnCommand(file:string,args:string[],cwd:string,options:CommandOption
 }
 export class Executor {
   constructor(readonly config:Config){}
-  async run(worktree:string,program:string,args:string[],install=false):Promise<CommandResult> {
-    const opts:CommandOptions={timeoutMs:this.config.limits.commandMs,maxOutputBytes:this.config.limits.maxOutputBytes,env:commandEnv(this.config)};
-    if(this.config.execution.mode==='host') return runCommand(program,args,worktree,opts);
+  /** Runs a repository command in the worktree (or `options.dir` inside it: multi-project repositories). */
+  async run(worktree:string,program:string,args:string[],install=false,options:{dir?:string;timeoutMs?:number;maxOutputBytes?:number}={}):Promise<CommandResult> {
+    const opts:CommandOptions={timeoutMs:options.timeoutMs??(install?Math.max(this.config.limits.commandMs,this.config.limits.installMs??0):this.config.limits.commandMs),maxOutputBytes:options.maxOutputBytes??this.config.limits.maxOutputBytes,env:commandEnv(this.config)};
+    const dir=options.dir?.replace(/^\/+|\/+$/g,'');
+    if(dir&&dir.split('/').some(p=>!p||p==='.'||p==='..')) throw new Error(`Unsafe project directory: ${dir}`);
+    if(this.config.execution.mode==='host') return runCommand(program,args,dir?join(worktree,...dir.split('/')):worktree,opts);
     if(isAbsolute(program)) throw new Error(`${program} is a host path (e.g. a Python venv); this toolchain needs execution.mode "host" or job commands that exist in the ${this.config.execution.image} image`);
     const name=`forgeflow-${randomUUID()}`;
     const c=this.config.execution;
     opts.onKill=()=>{spawn('docker',['rm','-f',name],{stdio:'ignore',windowsHide:true}).on('error',()=>{});};
-    const dockerArgs=['run','--rm','--name',name,'--memory',c.memory,'--cpus',String(c.cpus),'--pids-limit','128','--cap-drop','ALL','--security-opt','no-new-privileges','--mount',`type=bind,source=${worktree},target=/workspace`,'--workdir','/workspace','--env','CI=true','--env','NO_COLOR=1'];
+    const dockerArgs=['run','--rm','--name',name,'--memory',c.memory,'--cpus',String(c.cpus),'--pids-limit','128','--cap-drop','ALL','--security-opt','no-new-privileges','--mount',`type=bind,source=${worktree},target=/workspace`,'--workdir',dir?`/workspace/${dir}`:'/workspace','--env','CI=true','--env','NO_COLOR=1'];
     // Names only: docker copies each value from its own (filtered) environment, so values never appear in argv.
     for(const name of c.passEnv) if(process.env[name]!==undefined) dockerArgs.push('--env',name);
     if(!install&&!c.networkDuringChecks) dockerArgs.push('--network','none');

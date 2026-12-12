@@ -8,7 +8,7 @@ export type Stage = typeof STAGES[number];
 
 const PHASE_STAGE: Record<string, Stage> = {
   'queued': 'probe', 'model-probe': 'probe', 'probe-complete': 'probe',
-  'repository-analysis': 'analyze', 'dependencies': 'analyze', 'services': 'analyze', 'delivery-record': 'ship',
+  'repository-analysis': 'analyze', 'dependencies': 'analyze', 'services': 'analyze', 'baseline': 'analyze', 'delivery-record': 'ship',
   'specification': 'spec', 'planning': 'plan', 'change-planning': 'plan',
   'development': 'implement', 'test-authoring': 'implement', 'independent-review': 'review', 'quality-gates': 'verify',
   'integrating': 'ship', 'complete': 'ship',
@@ -18,6 +18,7 @@ const PHASE_TEXT: Record<string, string> = {
   'queued': 'Queued', 'model-probe': 'Probing model endpoint capabilities',
   'repository-analysis': 'Analysing repository structure, scripts and conventions',
   'dependencies': 'Installing dependencies', 'services': 'Starting database services and running migrations',
+  'baseline': 'Recording build, test and lint results of the base commit',
   'delivery-record': 'Writing FACTORY.md and factory-logs', 'specification': 'Writing specification and acceptance criteria',
   'planning': 'Breaking the specification into tasks', 'change-planning': 'Applying a change request to the plan',
   'development': 'Implementing tasks', 'test-authoring': 'Independent test author adding new tests', 'independent-review': 'Independent reviewer checking the diff',

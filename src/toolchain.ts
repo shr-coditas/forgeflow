@@ -3,9 +3,10 @@
 // directories live OUTSIDE the worktree (<worktreeRoot>/<jobId>/...) and in-tree build output is git-excluded.
 import { existsSync } from 'node:fs';
 import { readFile, writeFile } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { homedir } from 'node:os';
+import { dirname, isAbsolute, join } from 'node:path';
 import { z } from 'zod';
-import type { RepoAnalysis, RepoToolchain } from './types.js';
+import type { RepoAnalysis, RepoProject, RepoToolchain } from './types.js';
 import { cleanEnv, runCommand } from './process.js';
 import { hash, isSensitive, safePath } from './util.js';
 
@@ -17,8 +18,11 @@ export interface Toolchain {
   ignore?:string[];
   /** Ecosystem detected but its tool is unusable on this host; commands are empty. */
   problem?:string;
+  /** Further commands per verb that must also pass (e.g. the repository CI runs ruff and mypy); projects only. */
+  more?:Partial<Record<Verb,string[][]>>;
 }
-interface Ctx { files:string[]; root:string; jobDir:string; win:boolean; rootHas:(name:string)=>boolean; text:(path:string)=>Promise<string>; probe:(argv:string[])=>Promise<boolean>; onPath:(name:string)=>boolean; }
+/** CI `run:` lines whose working directory is the project directory (multi-project and uv detection). */
+interface Ctx { files:string[]; root:string; jobDir:string; win:boolean; ci:string[]; rootHas:(name:string)=>boolean; text:(path:string)=>Promise<string>; probe:(argv:string[])=>Promise<boolean>; onPath:(name:string)=>boolean; }
 type Made=Omit<Toolchain,'language'>&{language?:string};
 interface Preset { language:string; detect:(c:Ctx)=>boolean; make:(c:Ctx)=>Promise<Made>; }
 
@@ -101,7 +105,41 @@ const PRESETS:Preset[]=[
   {language:'Python',detect:c=>c.files.some(f=>f.endsWith('.py')),make:python},
 ];
 
+const PY_IGNORE=['__pycache__/','*.py[cod]','*.egg-info/','.pytest_cache/','.ruff_cache/','.mypy_cache/'];
+const PY_PROTECTED=[/(^|\/)(noxfile\.py|\.coveragerc|\.pre-commit-config\.ya?ml)$/];
+/** uv executable: on PATH, else the standalone installer locations (~/.local/bin, ~/.cargo/bin). */
+export function findUv():string|undefined {
+  if(onPath('uv'))return 'uv';
+  const exe=process.platform==='win32'?'uv.exe':'uv';
+  return [join(homedir(),'.local','bin',exe),join(homedir(),'.cargo','bin',exe)].find(p=>existsSync(p));
+}
+/** Coverage flags are reporting, not verification, and inflate output past the capture limit. */
+const dropCoverage=(a:string[])=>{const out:string[]=[];for(let i=0;i<a.length;i++){if(/^--cov-(report|config|fail-under)$/.test(a[i]!)){i++;continue;}if(!/^--(no-)?cov/.test(a[i]!))out.push(a[i]!);}return out;};
+/** pyproject.toml + uv.lock: `uv sync` builds the project's own .venv (git-excluded); tools run through `uv run --frozen`, matching the repository CI when it shows the commands. */
+async function uvProject(c:Ctx,uv:string):Promise<Made>{
+  const declared=await c.text('pyproject.toml'),run=[uv,'run','--frozen'],notes:string[]=[];
+  const ci=c.ci.filter(l=>CommandLine.safeParse(l).success).map(splitCommand).filter(a=>a[0]==='uv');
+  const tool=(a:string[])=>a.slice(2).find(x=>!x.startsWith('-'))??'';
+  const viaUv=(a:string[])=>[...run,...a.slice(2).filter(x=>x!=='--frozen')];
+  const sync=ci.find(a=>a[1]==='sync'),runs=ci.filter(a=>a[1]==='run');
+  const ciTest=runs.find(a=>/^(pytest|py\.test)$/.test(tool(a))||(tool(a)==='python'&&a.includes('pytest')));
+  const ciLint=runs.filter(a=>/^(ruff|mypy|flake8|pylint|black|isort|pyright)$/.test(tool(a)));
+  const tops=[...new Set(c.files.filter(f=>f.endsWith('.py')).map(f=>f.split('/')[0]!))].filter(t=>!/^(\.?venv|env|\.git|\.tox|node_modules|build|dist)$/i.test(t)).sort();
+  const build=[...run,'python','-m','compileall','-q',...tops.length?tops:['.']];
+  let test:string[]|undefined;
+  if(ciTest){test=viaUv(dropCoverage(ciTest));notes.push(`test: matches the repository CI (${ciTest.join(' ')})${ciTest.some(x=>/^--cov/.test(x))?'; coverage flags dropped':''}`);}
+  else if(/\bpytest\b/i.test(declared))test=[...run,'pytest'];
+  else if(c.files.some(f=>/(^|\/)(test_[^/]+|[^/]+_test)\.py$/.test(f)))test=[...run,'--with','pytest','pytest'];
+  if(test&&!test.some(x=>x.startsWith('--tb')))test.push('--tb=short');
+  const lint=ciLint.length?ciLint.map(viaUv):/\bruff\b/i.test(declared)?[[...run,'ruff','check','.']]:[build];
+  if(ciLint.length)notes.push(`lint: matches the repository CI (${ciLint.map(a=>a.slice(2).join(' ')).join('; ')})`);
+  else if(lint[0]===build)notes.push('lint: no ruff declared; lint falls back to a compileall syntax check');
+  if(!test)notes.push('test: no tests and no pytest declared; project has no test command');
+  return {manager:'uv',testFramework:'pytest',install:[sync?[uv,...sync.slice(1)]:[uv,'sync','--frozen']],commands:{build,test,lint:lint[0]},more:{lint:lint.slice(1)},
+    okExitCodes:{test:[5]},protectedPatterns:PY_PROTECTED,ignore:[...PY_IGNORE,'.venv/','.coverage','htmlcov/'],notes};
+}
 async function python(c:Ctx):Promise<Made>{
+  if(c.rootHas('pyproject.toml')&&c.rootHas('uv.lock')){const uv=findUv();if(uv&&await c.probe([uv,'--version']))return uvProject(c,uv);}
   const base=c.win?(await c.probe(['python','--version'])?['python']:await c.probe(['py','-3','--version'])?['py','-3']:undefined)
     :(await c.probe(['python3','--version'])?['python3']:await c.probe(['python','--version'])?['python']:undefined);
   if(!base)return missing(c.win?'python (or py -3)':'python3','Python');
@@ -120,8 +158,8 @@ async function python(c:Ctx):Promise<Made>{
   return {manager:'pip',venv,install,testFramework:'pytest',
     commands:{build,test:[py,'-m','pytest','-q'],lint:ruff?[py,'-m','ruff','check','.']:pyflakes?[py,'-m','pyflakes','.']:build},
     // pytest exit 5 = no tests collected: counted as a pass with evidence.
-    okExitCodes:{test:[5]},protectedPatterns:[/(^|\/)(noxfile\.py|\.coveragerc|\.pre-commit-config\.ya?ml)$/],
-    ignore:['__pycache__/','*.py[cod]','*.egg-info/','.pytest_cache/','.ruff_cache/','.mypy_cache/'],
+    okExitCodes:{test:[5]},protectedPatterns:PY_PROTECTED,
+    ignore:PY_IGNORE,
     notes:ruff||pyflakes?[]:['lint: no ruff or pyflakes declared; lint falls back to a compileall syntax check']};
 }
 
@@ -134,7 +172,7 @@ export function guessLanguage(files:string[]):string {
 }
 
 const pathCache=new Map<string,boolean>();
-function onPath(name:string):boolean {
+export function onPath(name:string):boolean {
   const cached=pathCache.get(name);if(cached!==undefined)return cached;
   const exts=process.platform==='win32'?['.exe','.cmd','.bat','.com']:[''];
   const found=(process.env.PATH??'').split(process.platform==='win32'?';':':').filter(Boolean).some(d=>exts.some(e=>existsSync(join(d,name+e))));
@@ -142,9 +180,9 @@ function onPath(name:string):boolean {
 }
 
 /** Detects the verification toolchain of a repository WITHOUT a root package.json (Node keeps its own path). */
-export async function detectToolchain(files:string[],root:string):Promise<Toolchain|undefined> {
+export async function detectToolchain(files:string[],root:string,options:{jobDir?:string;ci?:string[]}={}):Promise<Toolchain|undefined> {
   const rootFiles=new Set(files.filter(f=>!f.includes('/')));
-  const c:Ctx={files,root,jobDir:dirname(root),win:process.platform==='win32',rootHas:n=>rootFiles.has(n),
+  const c:Ctx={files,root,jobDir:options.jobDir??dirname(root),win:process.platform==='win32',ci:options.ci??[],rootHas:n=>rootFiles.has(n),
     text:async p=>{try{return (await readFile(await safePath(root,p),'utf8')).slice(0,200000);}catch{return '';}},
     probe:argv=>runCommand(argv[0]!,argv.slice(1),root,{timeoutMs:60000,env:cleanEnv()}).then(r=>r.code===0,()=>false),onPath};
   for(const preset of PRESETS){
@@ -185,7 +223,7 @@ export function parseCommandsAnswer(answer:string,existing:Commands={}):Commands
 /** Display form of an argv: the job venv python reads as `python`, other job paths as `<job>/...`. */
 export function displayCommand(argv:string[],tc?:{venv?:string},jobDir?:string):string {
   const py=tc?.venv?[join(tc.venv,'Scripts','python.exe'),join(tc.venv,'bin','python')]:[];
-  return argv.map(a=>py.includes(a)?'python':jobDir?a.split(jobDir).join('<job>'):a).join(' ');
+  return argv.map(a=>py.includes(a)?'python':isAbsolute(a)&&/[\\/]uv(\.exe)?$/i.test(a)?'uv':jobDir?a.split(jobDir).join('<job>'):a).join(' ');
 }
 
 /**
@@ -194,8 +232,10 @@ export function displayCommand(argv:string[],tc?:{venv?:string},jobDir?:string):
  * by name (build/test/lint) as display strings, so script checks and the check tool keep working by name.
  */
 export async function withToolchain(base:RepoAnalysis,root:string,overrides?:Commands):Promise<RepoAnalysis> {
-  const node=base.manifest!=='{}',jobDir=dirname(root);
-  const detected=node?undefined:await detectToolchain(base.files,root);
+  const node=base.manifest!=='{}',jobDir=dirname(root),ci=node?[]:await workflowRuns(base.files,root);
+  // No root package.json and manifests in sub-directories (backend/pyproject.toml, web/package.json): one toolchain per project.
+  if(!node&&!overrides){const found=await detectProjects(base.files,root,jobDir,ci);if(found)return withProjects(base,root,found);}
+  const detected=node?undefined:await detectToolchain(base.files,root,{ci:ci.filter(r=>!r.dir).map(r=>r.run)});
   if(!detected&&!overrides)return base;
   const language=detected?.language??(node?'Node':base.stack.find(s=>s.startsWith('language:'))?.slice(9)??guessLanguage(base.files));
   const tc:RepoToolchain={language,manager:detected?.manager??(node?base.packageManager:'custom'),commands:{},
@@ -220,6 +260,121 @@ export async function withToolchain(base:RepoAnalysis,root:string,overrides?:Com
   else if(!node)warnings.push(`Toolchain: ${language} (${tc.manager}); ${Object.entries(scripts).map(([k,v])=>`${k}=${v}`).join('; ')}`);
   for(const required of ['build','test'])if(!scripts[required])warnings.push(`Mandatory ${required} script is absent; job will require clarification`);
   const stack=node?base.stack:[...base.stack.filter(s=>!s.startsWith('language:')),`language:${language}`,...tc.testFramework?[`test-framework:${tc.testFramework}`]:[]];
-  if(tc.ignore?.length)await writeFile(join(jobDir,EXCLUDE_FILE),tc.ignore.join('\n')+'\n');
+  if(tc.ignore?.length)await addExcludes(jobDir,tc.ignore);
   return {...base,scripts,stack,warnings,protectedHashes,packageManager:node?base.packageManager:tc.manager,toolchain:tc};
+}
+
+/** Merges gitignore patterns into the per-job exclude list next to the worktree (order kept, no duplicates). */
+export async function addExcludes(jobDir:string,patterns:string[]):Promise<void> {
+  const file=join(jobDir,EXCLUDE_FILE),existing=existsSync(file)?(await readFile(file,'utf8')).split('\n').filter(Boolean):[];
+  const merged=[...new Set([...existing,...patterns])];
+  if(merged.length!==existing.length||!existsSync(file))await writeFile(file,merged.join('\n')+'\n');
+}
+
+const unquote=(v:string)=>v.trim().replace(/^(['"])(.*)\1$/,'$2').trim();
+/**
+ * `run:` lines of a GitHub Actions workflow with their working directory (step > job defaults > workflow
+ * defaults; '' = root). Line-based like parseWorkspaceGlobs: no YAML dependency; multi-line run blocks yield one entry per line.
+ */
+export function ciRuns(yaml:string):{dir:string;run:string}[] {
+  const out:{dir:string;run:string}[]=[],norm=(d:string)=>unquote(d).replace(/^\.(\/|$)/,'').replace(/\/+$/,'');
+  let wf:string|undefined,jobDir:string|undefined,inJobs=false,jobIndent=-1,defaults=-1;
+  let step:{indent:number;run?:string;dir?:string}|undefined,block:{indent:number;lines:string[]}|undefined;
+  const flush=()=>{if(step?.run!==undefined)for(const r of step.run.split('\n').map(x=>x.trim()).filter(x=>x&&!x.startsWith('#')))out.push({dir:norm(step.dir??jobDir??wf??''),run:r});step=undefined;};
+  for(const raw of yaml.replace(/^\uFEFF/,'').split(/\r?\n/)){
+    if(block){if(!raw.trim()||raw.search(/\S/)>block.indent){block.lines.push(raw.trim());continue;}step!.run=block.lines.join('\n');block=undefined;}
+    const line=raw.replace(/(^|\s)#.*$/,'');if(!line.trim())continue;
+    const indent=line.search(/\S/);let text=line.trim();
+    if(defaults>=0&&indent<=defaults)defaults=-1;
+    if(step&&indent<=step.indent&&!(indent===step.indent&&text.startsWith('-')))flush();
+    if(indent===0){flush();inJobs=/^jobs\s*:/.test(text);jobIndent=-1;jobDir=undefined;if(/^defaults\s*:/.test(text))defaults=0;continue;}
+    if(inJobs&&(jobIndent<0||indent<=jobIndent)){flush();jobIndent=indent;jobDir=undefined;continue;}
+    if(/^defaults\s*:\s*$/.test(text)){defaults=indent;continue;}
+    if(/^-(\s|$)/.test(text)&&(!step||indent<=step.indent)){flush();step={indent};text=text.slice(1).trim();if(!text)continue;}
+    const kv=/^([\w-]+)\s*:\s*(.*)$/.exec(text);if(!kv)continue;
+    const key=kv[1]!,value=kv[2]!;
+    if(key==='working-directory'){if(defaults>=0){if(inJobs)jobDir=value;else wf=value;}else if(step)step.dir=value;continue;}
+    if(key==='run'&&step&&defaults<0){if(/^[|>][-+]?\d*$/.test(value))block={indent,lines:[]};else step.run=unquote(value);}
+  }
+  if(block&&step)step.run=block.lines.join('\n');
+  flush();return out;
+}
+async function workflowRuns(files:string[],root:string):Promise<{dir:string;run:string}[]> {
+  const out:{dir:string;run:string}[]=[];
+  for(const p of files.filter(f=>/^\.github\/workflows\/[^/]+\.ya?ml$/.test(f)).slice(0,20)){try{out.push(...ciRuns((await readFile(await safePath(root,p),'utf8')).slice(0,200000)));}catch{/* unreadable workflow: no CI hints */}}
+  return out;
+}
+
+/** Node project in a sub-directory (or scaffolded by the developer): scripts by name, manager from lockfile or packageManager. */
+export async function nodeProject(path:string,files:string[],scaffold=false):Promise<Toolchain> {
+  let pkg:{scripts?:Record<string,string>;packageManager?:string;dependencies?:Record<string,string>;devDependencies?:Record<string,string>}={};
+  try{pkg=JSON.parse(await readFile(join(path,'package.json'),'utf8')) as typeof pkg;}catch{/* unreadable manifest: no scripts */}
+  const scripts=typeof pkg.scripts==='object'&&pkg.scripts?pkg.scripts:{},has=(f:string)=>files.includes(f)||existsSync(join(path,f));
+  const pm=has('pnpm-lock.yaml')||pkg.packageManager?.startsWith('pnpm')?'pnpm':has('yarn.lock')||pkg.packageManager?.startsWith('yarn')?'yarn':'npm';
+  const lock=has({npm:'package-lock.json',pnpm:'pnpm-lock.yaml',yarn:'yarn.lock'}[pm]);
+  // An existing project never gains a lockfile (protected); a scaffolded one owns its lockfile, which follows its package.json.
+  const frozen=lock&&!scaffold,install=pm==='npm'?[frozen?'ci':'install','--no-audit','--no-fund',...lock||scaffold?[]:['--package-lock=false']]:pm==='pnpm'?['install',...frozen?['--frozen-lockfile']:scaffold?[]:['--no-lockfile']]:['install',...frozen?['--immutable']:[]];
+  const deps={...pkg.dependencies,...pkg.devDependencies},run=(name:string)=>scripts[name]?[pm,'run',name]:undefined;
+  const notes=['build','test','lint'].filter(n=>!scripts[n]).map(n=>`${n}: package.json has no "${n}" script`);
+  return {language:deps.typescript?'TypeScript':'JavaScript',manager:pm,install:[[pm,...install]],commands:{build:run('build'),test:run('test'),lint:run('lint')},
+    testFramework:deps.vitest?'Vitest':deps.jest?'Jest':scripts.test?`${pm} test`:undefined,ignore:['/node_modules/','/dist/','/coverage/','*.tsbuildinfo'],notes};
+}
+/** Ignore pattern of a project-relative toolchain, anchored to its directory when the pattern is anchored. */
+export const anchorIgnore=(dir:string,pattern:string)=>dir&&pattern.startsWith('/')?`/${dir}${pattern}`:pattern;
+/** RepoProject from a detected toolchain: commands per verb (main + more); lint reuses build like single-root toolchains. */
+export function toProject(name:string,dir:string,t:Toolchain):RepoProject {
+  const commands:Record<string,string[][]>={};
+  for(const v of ['build','test','lint'] as const){const list=[...t.commands[v]?[t.commands[v]]:[],...t.more?.[v]??[]];if(list.length)commands[v]=list;}
+  const notes=[...t.notes??[]];
+  if(!commands.lint&&commands.build&&t.manager!=='npm'&&t.manager!=='pnpm'&&t.manager!=='yarn'){commands.lint=commands.build;notes.push('lint: no lint command; lint reuses build');}
+  return {name,dir,language:t.language,manager:t.manager,...t.install?{install:t.install}:{},commands,...t.testFramework?{testFramework:t.testFramework}:{},...t.okExitCodes?{okExitCodes:t.okExitCodes as Record<string,number[]>}:{},...notes.length?{notes}:{},...t.problem?{problem:t.problem}:{}};
+}
+
+const PROJECT_MANIFEST=/^(pyproject\.toml|setup\.py|setup\.cfg|Pipfile|requirements[^/]*\.txt|package\.json|go\.mod|Cargo\.toml|pom\.xml|build\.gradle(\.kts)?|composer\.json|Gemfile|mix\.exs|pubspec\.yaml)$/i;
+/** Directory names that never hold a project of their own (dependencies, environments, tests, fixtures, docs, build output). */
+export const NOT_PROJECT=/^(node_modules|\.venv|venv|env|tests?|__tests__|specs?|fixtures?|vendor|dist|build|target|docs?|examples?|coverage)$/i;
+const ecosystem=(file:string)=>file==='package.json'?'node':/^Cargo\.toml$/i.test(file)?'rust':/^(pyproject\.toml|setup\.(py|cfg)|Pipfile|requirements[^/]*\.txt)$/i.test(file)?'python':/^(pom\.xml|build\.gradle)/i.test(file)?'jvm':file.toLowerCase();
+/**
+ * Projects of a repository without a root package.json: the root (when it has its own manifest) and first/second-level
+ * directories with a manifest of another ecosystem than the root's (same-ecosystem sub-modules belong to the root build).
+ * undefined when there is no sub-directory project (single-root toolchains keep their own path).
+ */
+export async function detectProjects(files:string[],root:string,jobDir=dirname(root),ci:{dir:string;run:string}[]=[]):Promise<{projects:RepoProject[];ignore:string[];patterns:RegExp[]}|undefined> {
+  const rootEco=new Set(files.filter(f=>!f.includes('/')&&PROJECT_MANIFEST.test(f)).map(ecosystem)),dirs=new Map<string,Set<string>>();
+  for(const f of files){
+    const parts=f.split('/');
+    if(parts.length<2||parts.length>3||!PROJECT_MANIFEST.test(parts.at(-1)!)||parts.slice(0,-1).some(p=>NOT_PROJECT.test(p)||p.startsWith('.')))continue;
+    const dir=parts.slice(0,-1).join('/');if(!dirs.has(dir))dirs.set(dir,new Set());dirs.get(dir)!.add(ecosystem(parts.at(-1)!));
+  }
+  const subs=[...dirs].filter(([dir,eco])=>!(dir.includes('/')&&dirs.has(dir.split('/')[0]!))&&[...eco].some(e=>!rootEco.has(e))).map(([dir])=>dir).sort();
+  if(!subs.length)return undefined;
+  const projects:RepoProject[]=[],ignore:string[]=[],patterns:RegExp[]=[];
+  for(const dir of [...rootEco.size?['']:[],...subs]){
+    const prefix=dir?`${dir}/`:'',own=files.filter(f=>f.startsWith(prefix)&&!subs.some(x=>x!==dir&&f.startsWith(`${x}/`))).map(f=>f.slice(prefix.length));
+    const name=dir?dir.replaceAll('/','-'):'root',path=dir?join(root,...dir.split('/')):root;
+    const made=own.includes('package.json')?await nodeProject(path,own):await detectToolchain(own,path,{jobDir:join(jobDir,'projects',name),ci:ci.filter(r=>r.dir===dir).map(r=>r.run)});
+    if(!made)continue;
+    projects.push(toProject(name,dir,made));ignore.push(...(made.ignore??[]).map(p=>anchorIgnore(dir,p)));patterns.push(...made.protectedPatterns??[]);
+  }
+  return projects.length?{projects,ignore,patterns}:undefined;
+}
+async function withProjects(base:RepoAnalysis,root:string,found:{projects:RepoProject[];ignore:string[];patterns:RegExp[]}):Promise<RepoAnalysis> {
+  const {projects}=found,jobDir=dirname(root),scripts:Record<string,string>={};
+  for(const v of ['build','test','lint']){
+    const parts=projects.filter(p=>p.commands[v]?.length).map(p=>{const line=p.commands[v]!.map(a=>displayCommand(a,undefined,jobDir)).join(' && ');scripts[`${p.name}:${v}`]=`(in ${p.dir||'.'}) ${line}`;return `${p.name}: ${line}`;});
+    if(parts.length)scripts[v]=`every project: ${parts.join(' | ')}`;
+  }
+  const languages=[...new Set(projects.map(p=>p.language))],usable=projects.filter(p=>!p.problem);
+  const tc:RepoToolchain={language:languages.join(' + '),manager:'projects',commands:{},...found.ignore.length?{ignore:[...new Set(found.ignore)]}:{},
+    notes:projects.flatMap(p=>(p.notes??[]).map(n=>`${p.name}: ${n}`)),...usable.length?{}:{problem:projects.map(p=>`${p.name}: ${p.problem}`).join('; ')}};
+  const protectedHashes={...base.protectedHashes};
+  for(const p of base.files.filter(f=>!isSensitive(f)&&!protectedHashes[f]&&found.patterns.some(r=>r.test(f)))){
+    try{protectedHashes[p]=hash(await readFile(await safePath(root,p)));}catch{/* unreadable: integrity check still guards protected paths */}
+  }
+  const warnings=base.warnings.filter(w=>!/^(No package\.json|Mandatory \w+ script is absent)/.test(w));
+  for(const p of projects)warnings.push(`Project ${p.name} (${p.dir||'.'}): ${p.language} (${p.manager})${p.problem?`; problem: ${p.problem}`:`; ${Object.keys(p.commands).map(v=>`${p.name}:${v}`).join(', ')}`}`);
+  for(const required of ['build','test'])if(!scripts[required])warnings.push(`Mandatory ${required} script is absent; job will require clarification`);
+  const stack=[...base.stack.filter(s=>!s.startsWith('language:')),...languages.map(l=>`language:${l}`),...projects.map(p=>`project:${p.name}=${p.dir||'.'} ${p.language}/${p.manager}${p.testFramework?` (${p.testFramework})`:''}`)];
+  if(tc.ignore?.length)await addExcludes(jobDir,tc.ignore);
+  return {...base,scripts,stack,warnings,protectedHashes,packageManager:'projects',toolchain:tc,projects};
 }

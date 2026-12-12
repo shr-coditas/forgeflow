@@ -55,7 +55,31 @@ export interface RepoAnalysis {
   composeFile?: string;
   /** Non-Node toolchain or job command overrides: argv per verification script name (see toolchain.ts). */
   toolchain?: RepoToolchain;
+  /** Multi-project repositories (e.g. backend/ Python + web/ Node): one toolchain per project directory; build/test/lint aggregate across them. */
+  projects?: RepoProject[];
+  /** Directories (relative, '' = root) holding a tracked .env.example. */
+  envDirs?: string[];
 }
+export interface RepoProject {
+  /** Script prefix (`backend` in `backend:test`); `root` for the repository root. */
+  name: string; dir: string; language: string; manager: string;
+  /** Install steps (argv) run in `dir`; Node steps get --ignore-scripts and registry scope flags at install time. */
+  install?: string[][];
+  /** Commands per verb (build/test/lint), each run in `dir`; several commands (e.g. ruff + mypy) all have to pass. */
+  commands: Record<string, string[][]>;
+  testFramework?: string; okExitCodes?: Record<string, number[]>; notes?: string[]; problem?: string;
+}
+/** Result of one verification command on the base commit, before any development. */
+export interface BaselineEntry {
+  command: string; code: number; ok: boolean;
+  /** false when the command could not run at all (timeout, missing tool or infrastructure, no parseable result). */
+  ran: boolean; summary: string;
+  /** Failing test ids (pytest node ids, vitest/jest/node test names) when parseable. */
+  failures?: string[]; counts?: Record<string, number>;
+  /** Normalized diagnostics (file: message, without line numbers) of failing build/lint commands. */
+  diagnostics?: string[];
+}
+export interface Baseline { head: string; capturedAt: string; entries: Record<string, BaselineEntry>; skipped?: string; }
 export interface RepoToolchain {
   language: string; manager: string; commands: Record<string, string[]>; install?: string[][];
   testFramework?: string; venv?: string; okExitCodes?: Record<string, number[]>; notes?: string[]; ignore?: string[]; problem?: string;
@@ -85,6 +109,10 @@ export interface Job {
   /** Revision for which the test author last ran (once per revision, not per repair). */
   testsWrittenRevision?: number;
   reporting: { sent: number; failed: number; lastSuccess?: string; lastError?: string };
+  /** Verification results on the base commit; gates fail only on new failures. */
+  baseline?: Baseline;
+  /** Node projects the developer scaffolded in directories that did not exist at the base commit. */
+  scaffolded?: { name: string; dir: string; installedHash?: string; installError?: string }[];
 }
 export const Review = z.object({
   approved: z.boolean(), summary: z.string().min(1).max(4000),

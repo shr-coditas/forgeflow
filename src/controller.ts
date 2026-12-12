@@ -12,7 +12,8 @@ import { QualityGates } from './gates.js';
 import { Reporter } from './reporting.js';
 import { analyzeRepository, commitTask, git, installDependencies, integrate, prepareRepository } from './repository.js';
 import { nextReadyTask } from './scheduler.js';
-import { loadUiKnowledge, startServices } from './workspace.js';
+import { dedupeKnowledge, fetchUiKnowledge, loadUiKnowledge, startServices } from './workspace.js';
+import { baselineSummary, captureBaseline, ensureScaffold } from './projects.js';
 import { deliveryOnlyChange, writeDelivery } from './delivery.js';
 import { LogPublisher } from './logPublisher.js';
 import { GithubClient, IssueWatcher, gitAuthArgs, issueRequirement, parseRepoSlug, resolveGithubToken, type GithubIssue } from './github.js';
@@ -126,6 +127,12 @@ export class Controller {
     }
     await this.store.save(job);
   }
+  /** New Node projects the developer scaffolded are installed (registry scopes applied) and their generated lockfile committed before tests and gates. */
+  private async scaffold(job:Job):Promise<void>{
+    const list=await ensureScaffold(job,this.config,this.store,this.executor);if(!list.length)return;
+    const commit=await commitTask(job,'scaffold-install',this.store);
+    await this.store.event(job.id,'scaffold.ready',{projects:list.map(s=>({name:s.name,dir:s.dir,installed:!s.installError})),commit:commit??null});
+  }
   private async execute(id:string):Promise<void>{
     try{await this.executeInner(id);}finally{this.watchers.get(id)?.();this.watchers.delete(id);this.logTimers.get(id)?.();this.logTimers.delete(id);}
   }
@@ -191,7 +198,12 @@ export class Controller {
         }
         if(!job.dependenciesInstalled){await this.phase(job,'dependencies');await installDependencies(job,this.config,this.store,this.executor);job.dependenciesInstalled=true;await this.store.save(job);}
         if(!job.servicesStarted){await this.phase(job,'services');await startServices(job.worktree!,job,this.config,this.store);job.servicesStarted=true;await this.store.save(job);}
-        if(!job.knowledge){job.knowledge=await loadUiKnowledge(job.worktree!,(job.analysis.workspaces??[]).map(w=>w.path));await this.store.save(job);await this.store.event(job.id,'knowledge.loaded',{sources:job.knowledge.map(k=>k.source),chars:job.knowledge.reduce((n,k)=>n+k.text.length,0)});}
+        if(!job.knowledge){job.knowledge=dedupeKnowledge([...await loadUiKnowledge(job.worktree!,[...(job.analysis.workspaces??[]).map(w=>w.path),...(job.analysis.projects??[]).map(p=>p.dir).filter(Boolean)]),...await fetchUiKnowledge(this.config,this.store,job.id)]);await this.store.save(job);await this.store.event(job.id,'knowledge.loaded',{sources:job.knowledge.map(k=>k.source),chars:job.knowledge.reduce((n,k)=>n+k.text.length,0)});}
+        // Before any development: record what already fails on the base commit, so gates only fail on regressions.
+        if(!job.baseline&&this.config.execution.baseline!==false){
+          await this.phase(job,'baseline');job.baseline=await captureBaseline(job,this.config,this.store,this.executor);await this.store.save(job);
+          await this.store.artifact(job.id,'baseline.json',job.baseline);await this.store.event(job.id,'baseline.captured',{summary:baselineSummary(job.baseline)});
+        }
         await this.watchIssues(job);
         if(!job.specification){await this.phase(job,'specification');job.specification=await this.agents.specify(job);await this.store.save(job);await this.store.artifact(job.id,`specification-r${job.revision}.json`,job.specification);}
         const unanswered=job.specification.questions.filter(q=>!job.clarifications.some(c=>c.question===q&&c.answer));
@@ -216,6 +228,7 @@ export class Controller {
             continue;
           }
           if(job.tasks.some(t=>t.state==='pending'||t.state==='running'||t.state==='failed'))throw new Error('Task graph is blocked; no eligible task');
+          await this.scaffold(job);
           if(this.config.testAuthor&&job.testsWrittenRevision!==job.revision){await this.authorTests(job);if(job.changes.some(c=>c.state==='pending'))continue;}
           await this.phase(job,'quality-gates');const gates=await this.gates.run(job);
           if(job.changes.some(c=>c.state==='pending'))continue;

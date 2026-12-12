@@ -26,7 +26,9 @@ export const ConfigSchema = z.object({
     maxModelCalls: z.number().int().min(1).default(150), maxTokens: z.number().int().min(1).default(300000),
     retries: z.number().int().min(0).max(2).default(2), maxFileBytes: z.number().int().min(100).default(100000),
     maxContextChars: z.number().int().min(1000).default(40000), maxOutputBytes: z.number().int().min(1000).default(100000),
-  }).default(() => ({ jobMs:10800000, taskMs:600000, commandMs:120000, maxToolSteps:24, maxModelCalls:150, maxTokens:300000, retries:2, maxFileBytes:100000, maxContextChars:40000, maxOutputBytes:100000 })),
+    // Dependency installs (uv sync, npm ci, ...) and per-project verification runs of multi-project repositories.
+    installMs: z.number().int().min(100).default(900000), projectCommandMs: z.number().int().min(100).default(900000),
+  }).default(() => ({ jobMs:10800000, taskMs:600000, commandMs:120000, maxToolSteps:24, maxModelCalls:150, maxTokens:300000, retries:2, maxFileBytes:100000, maxContextChars:40000, maxOutputBytes:100000, installMs:900000, projectCommandMs:900000 })),
   execution: z.object({
     mode: z.enum(['host', 'docker']).default('docker'), image: z.string().default('node:22-bookworm-slim'),
     installDependencies: z.boolean().default(true), allowInstallScripts: z.boolean().default(false),
@@ -37,7 +39,11 @@ export const ConfigSchema = z.object({
     services: z.enum(['auto','off']).default('auto'),
     // Extra environment variable NAMES passed through to repository commands (values never logged).
     passEnv: z.array(z.string().regex(/^[A-Z_][A-Z0-9_]*$/)).default([]),
-  }).default(() => ({ mode:'docker' as const, image:'node:22-bookworm-slim', installDependencies:true, allowInstallScripts:false, networkDuringChecks:false, memory:'1g', cpus:2, allowedScripts:['build','test','lint','typecheck','test:unit','test:integration'], services:'auto' as const, passEnv:[] })),
+    // Private npm scopes: scope -> registry URL, passed to npm/pnpm as --<scope>:registry=<url>. Auth stays in the user's ~/.npmrc (never read here).
+    registryScopes: z.record(z.string().regex(/^@[a-z0-9][a-z0-9._-]*$/i), HttpUrl).default({}),
+    // Run build/test/lint once on the base commit so gates fail only on regressions, never on pre-existing failures.
+    baseline: z.boolean().default(true),
+  }).default(() => ({ mode:'docker' as const, image:'node:22-bookworm-slim', installDependencies:true, allowInstallScripts:false, networkDuringChecks:false, memory:'1g', cpus:2, allowedScripts:['build','test','lint','typecheck','test:unit','test:integration'], services:'auto' as const, passEnv:[], registryScopes:{}, baseline:true })),
   github: z.object({
     pollIssues: z.boolean().default(true), intervalMs: z.number().int().min(5000).max(600000).default(60000),
     tokenEnv: z.string().default('GITHUB_TOKEN'), commentOnIssues: z.boolean().default(true),
@@ -58,6 +64,8 @@ export const ConfigSchema = z.object({
     intervalMs: z.number().int().min(15000).max(3600000).default(120000),
   }).default(() => ({ publish:true, branch:'factory-logs', intervalMs:120000 })),
   knowledgeFiles: z.array(z.string()).default([]),
+  // npm packages whose agents/llms.txt (UI library rules) is fetched with `npm pack` before specification.
+  uiKnowledgePackages: z.array(z.string().regex(/^(@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*$/i)).default([]),
   // Independent test author adds NEW test files after development, before quality gates.
   testAuthor: z.boolean().default(true),
 }).strict();

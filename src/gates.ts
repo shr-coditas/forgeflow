@@ -5,6 +5,7 @@ import { Store } from './store.js';
 import { Executor } from './process.js';
 import { git, protectedIntegrity } from './repository.js';
 import { errorText, safePath, scriptName } from './util.js';
+import { judge, record, unitScript, verifyUnits } from './projects.js';
 
 export function scanSecurity(diff:string):string[]{
   const findings:string[]=[];
@@ -40,6 +41,13 @@ export class QualityGates {
     const checkScript=async(requested:string)=>{
       const script=scriptName(requested);
       const cached=scriptEvidence.get(script);if(cached)return cached;
+      // Multi-project repositories, scaffolded projects and `<project>:<verb>`: every command per project, judged against the baseline.
+      const unit=unitScript(job,script);
+      if(unit){
+        const v=await verifyUnits(this.executor,this.config,job,unit.verb,unit.only);
+        await this.store.event(job.id,'gate.command',{script,code:v.result.code,durationMs:v.result.durationMs,evidence:v.evidence.slice(0,6000)});
+        const result={passed:v.passed,evidence:v.evidence};scriptEvidence.set(script,result);return result;
+      }
       if(!job.analysis!.scripts[script])return {passed:false,evidence:`Mandatory script ${script} is missing`};
       const tc=job.analysis!.toolchain;
       const r=await this.executor.script(job.worktree!,job.analysis!.packageManager,script,job.analysis);
@@ -49,7 +57,9 @@ export class QualityGates {
       // Toolchain exit codes that mean "no tests collected" (pytest 5) pass, with that stated in the evidence.
       const accepted=r.code!==0&&!r.timedOut&&!r.outputLimited&&(tc?.okExitCodes?.[script]??[]).includes(r.code);
       const notes=(tc?.notes??[]).filter(n=>n.startsWith(`${script}:`)).map(n=>`; note: ${n.slice(script.length+1).trim()}`).join('');
-      const result={passed:(r.code===0||accepted)&&!emptyTests,evidence:`exit=${r.code}; timeout=${r.timedOut}; outputLimited=${r.outputLimited}${emptyTests?'; no tests executed':''}${accepted?`; exit ${r.code} means no tests were collected (${tc!.testFramework??tc!.language}); counted as pass`:''}${notes}\n${output.slice(-14000)}`};
+      // Failing on the base commit too: only new failures count (pre-existing ones are listed, not attributed to the job).
+      const base=job.baseline?.entries[script],verdict=r.code!==0&&!accepted&&base&&!base.ok?judge(record(script,'',script.startsWith('test')?'test':script,script,r,tc?.okExitCodes?.[script]),base):undefined;
+      const result={passed:(r.code===0||accepted||Boolean(verdict?.passed))&&!emptyTests,evidence:`exit=${r.code}; timeout=${r.timedOut}; outputLimited=${r.outputLimited}${emptyTests?'; no tests executed':''}${accepted?`; exit ${r.code} means no tests were collected (${tc!.testFramework??tc!.language}); counted as pass`:''}${notes}${verdict?`; baseline: ${verdict.text}`:''}\n${output.slice(-14000)}`};
       scriptEvidence.set(script,result);return result;
     };
     for(const script of ['build','test'])await add(script,()=>checkScript(script));

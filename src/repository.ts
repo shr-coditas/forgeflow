@@ -10,6 +10,7 @@ import { gitAuthArgs, resolveGithubToken } from './github.js';
 import { atomicJson, hash, isProtected, isSensitive, isTestPath, readJson, safePath } from './util.js';
 import { envFilePath, findComposeFile, parseWorkspaceGlobs, workspacePackageManifests } from './workspace.js';
 import { EXCLUDE_FILE, displayCommand, guessLanguage, withToolchain } from './toolchain.js';
+import { nodeInstall, registryFlags, scaffoldAddition } from './projects.js';
 
 const Manifest=z.object({name:z.string().optional(),scripts:z.record(z.string(),z.string()).default({}),dependencies:z.record(z.string(),z.string()).default({}),devDependencies:z.record(z.string(),z.string()).default({}),packageManager:z.string().optional(),workspaces:z.union([z.array(z.string()),z.object({packages:z.array(z.string()).default([])}).passthrough()]).optional().catch(undefined)}).passthrough();
 
@@ -60,7 +61,7 @@ export async function prepareRepository(job:Job,config:Config,store:Store):Promi
 export async function analyzeRepository(job:Job,config:Config,store:Store):Promise<RepoAnalysis> {
   const root=job.worktree!;
   const head=await git(root,'rev-parse','HEAD');
-  const cacheKey=hash(`${head}:analysis-v5`),cachePath=join(config.dataDir,'cache',`${cacheKey}.json`);
+  const cacheKey=hash(`${head}:analysis-v6`),cachePath=join(config.dataDir,'cache',`${cacheKey}.json`);
   // The cache holds the job-independent analysis; toolchain paths (venv, build dirs) and job command overrides are applied per job.
   if(existsSync(cachePath)){
     const cached=await readJson<RepoAnalysis>(cachePath); await store.event(job.id,'analysis.cache_hit',{cacheKey});
@@ -107,12 +108,28 @@ export async function analyzeRepository(job:Job,config:Config,store:Store):Promi
   if(manifest==='{}'){const lang=guessLanguage(files);warnings.push(`No package.json: this is a ${lang} repository, not a Node.js project`);stack.push(`language:${lang}`);}
   for(const required of ['build','test']) if(!pkg.scripts[required]) warnings.push(`Mandatory ${required} script is absent; job will require clarification`);
   if(Object.keys(dependencies).some(p=>/sunset/i.test(p))&&!config.knowledgeFiles.length) warnings.push('Sunset UI detected: use repository examples; external API documentation is not configured');
-  const result:RepoAnalysis={head,cacheKey,files,scripts:pkg.scripts,packageManager,stack,context,protectedHashes,manifest,warnings,...workspaces.length?{workspaces}:{},...composeFile?{composeFile}:{}};
+  const envDirs=[...new Set(tracked.filter(p=>/(^|\/)\.env\.example$/.test(p)&&!/(^|\/)node_modules\//.test(p)).map(p=>p.includes('/')?dirname(p):''))].sort();
+  const result:RepoAnalysis={head,cacheKey,files,scripts:pkg.scripts,packageManager,stack,context,protectedHashes,manifest,warnings,...workspaces.length?{workspaces}:{},...composeFile?{composeFile}:{},...envDirs.length?{envDirs}:{}};
   await atomicJson(cachePath,result); const applied=await withToolchain(result,root,job.input.commands); await store.artifact(job.id,'analysis.json',applied); return applied;
 }
 export async function installDependencies(job:Job,config:Config,store:Store,executor:Executor):Promise<void> {
   if(!config.execution.installDependencies) return;
   const a=job.analysis!,manager=a.packageManager,tc=a.toolchain;
+  if(a.projects?.length){
+    // One install per project, in its own directory. A failing project does not stop the others: its gates fail (or match the baseline) with the reason.
+    const jobDir=dirname(job.worktree!);let failed=0,attempted=0;
+    for(const p of a.projects){
+      if(p.problem){await store.event(job.id,'dependencies.skipped',{project:p.name,reason:p.problem});continue;}
+      for(const step of p.install??[]){
+        const argv=['npm','pnpm','yarn'].includes(step[0]!)?nodeInstall(step,config):step;attempted++;
+        const r=await executor.run(job.worktree!,argv[0]!,argv.slice(1),true,{dir:p.dir});
+        await store.event(job.id,'dependencies.install',{project:p.name,dir:p.dir,command:displayCommand(argv,undefined,jobDir),...r});
+        if(r.code!==0){failed++;await store.event(job.id,'dependencies.install_failed',{project:p.name,code:r.code,timedOut:r.timedOut});break;}
+      }
+    }
+    if(attempted&&failed===attempted)throw new Error('Dependency installation failed for every project; see event log');
+    return;
+  }
   if(tc&&(tc.language!=='Node'||tc.install)){
     // Toolchain install steps (venv, pip, go mod download, ...) or a job install override; each step is one event.
     for(const step of tc.install??[]){
@@ -127,6 +144,7 @@ export async function installDependencies(job:Job,config:Config,store:Store,exec
   const args=manager==='npm'?[a.files.includes('package-lock.json')?'ci':'install','--no-audit','--no-fund']:manager==='pnpm'?(a.files.includes('pnpm-lock.yaml')?['install','--frozen-lockfile']:['install']):['install','--immutable'];
   if(!config.execution.allowInstallScripts) args.push('--ignore-scripts');
   if(manager==='npm'&&!a.files.includes('package-lock.json'))args.push('--package-lock=false');
+  if(manager==='npm'||manager==='pnpm')args.push(...registryFlags(config));
   const r=await executor.run(job.worktree!,manager,args,true);
   await store.event(job.id,'dependencies.install',r);
   if(r.code!==0) throw new Error('Dependency installation failed; see event log');
@@ -140,8 +158,9 @@ export async function protectedIntegrity(job:Job):Promise<string[]> {
   const changed=(await git(job.worktree!,'diff','--name-only',job.baseHead!)).split('\n').filter(Boolean);
   const untracked=(await git(job.worktree!,'ls-files','--others','--exclude-standard')).split('\n').filter(Boolean);
   // New test files from the test author are allowed; manifests/lockfiles/configs never are, even if listed.
-  const authored=new Set((job.testFiles??[]).filter(isTestPath));
-  for(const path of [...changed,...untracked]) if(isProtected(path)&&!job.analysis!.protectedHashes[path]&&!authored.has(path)) issues.push(`Protected file added: ${path}`);
+  const authored=new Set((job.testFiles??[]).filter(isTestPath)),baseline=[...job.analysis!.files,...Object.keys(job.analysis!.protectedHashes)];
+  // Scaffold mode: manifests/configs (and install-generated lockfiles) of a NEW directory, without credentials, are additions, not tampering.
+  for(const path of [...changed,...untracked]) if(isProtected(path)&&!job.analysis!.protectedHashes[path]&&!authored.has(path)&&!await scaffoldAddition(job.worktree!,path,baseline)) issues.push(`Protected file added: ${path}`);
   return issues;
 }
 export async function commitTask(job:Job,taskId:string,store:Store):Promise<string|undefined> {
