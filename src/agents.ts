@@ -185,7 +185,7 @@ export class Agents {
           if(action.tool==='replace'&&!created.includes(action.path))throw new Error('replace only edits test files you created; use write for a new file');
           result=await this.edit(path,action);
           if(!created.includes(action.path)){created.push(action.path);job.testFiles=[...new Set([...(job.testFiles??[]),action.path])];await this.store.save(job);}
-        }else result=await this.executeTool(job,{...task,files:created},action);
+        }else result=repeatedRead(history,action)??await this.executeTool(job,{...task,files:created},action);
         await this.store.event(job.id,'tool.result',{taskId:task.id,step,tool:action.tool,result:action.tool==='read'||action.tool==='search'?{chars:result.length}:result.slice(0,4000)});
         if(action.tool==='finish'){await this.store.event(job.id,'tests.authored',{taskId:task.id,files:created,summary:result});return result;}
         history.push({action:action.tool==='write'?{...action,content:'[saved]'}:action,result:result.slice(-12000)});
@@ -217,6 +217,8 @@ export class Agents {
           await this.store.event(job.id,'decision.recorded',{taskId:task.id,question:action.question,answer,by:'policy'});
           history.push({action,result:answer});continue;
         }
+        const repeat=repeatedRead(history,action);
+        if(repeat){history.push({action,result:repeat});await this.store.event(job.id,'tool.repeat_blocked',{taskId:task.id,step,path:'path'in action?action.path:undefined});continue;}
         const result=await this.executeTool(job,task,action);
         await this.store.event(job.id,'tool.result',{taskId:task.id,step,tool:action.tool,result:action.tool==='read'||action.tool==='search'?{chars:result.length}:result.slice(0,4000)});
         if(action.tool==='finish')return;
@@ -233,4 +235,20 @@ export class Agents {
     if(result.findings.some(f=>f.severity==='critical'||f.severity==='high'))result.approved=false;
     await this.store.artifact(job.id,`review-r${job.revision}.json`,result);return result;
   }
+}
+
+/**
+ * Open-weight models sometimes re-read the same unchanged file in a loop. If an identical read is still
+ * inside the visible tool window (last 6 steps) and the file was not edited since, answer with a nudge.
+ */
+export function repeatedRead(history:{action:{tool:string;path?:string};result:string}[],action:{tool:string;path?:string}):string|undefined{
+  if(action.tool!=='read'||!action.path)return undefined;
+  const window=history.slice(-6);
+  for(let i=window.length-1;i>=0;i--){
+    const h=window[i]!;
+    if(h.action.path===action.path&&['write','replace','delete'].includes(h.action.tool))return undefined;
+    if(h.action.tool==='read'&&h.action.path===action.path&&!h.result.startsWith('You already read'))
+      return `You already read ${action.path} and it has not changed; its full content is in recentTools above. Do not read it again: act now with replace (exact oldText from that content), write, check or finish.`;
+  }
+  return undefined;
 }
