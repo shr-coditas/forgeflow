@@ -181,7 +181,9 @@ export class Agents {
     if(step.tool==='read'){
       const content=await readFile(await safePath(root,step.path),'utf8');
       if(content.length>this.config.limits.maxFileBytes)throw new Error('File exceeds read limit');
-      return content.slice(step.offset,step.offset+step.length);
+      const part=content.slice(step.offset,step.offset+step.length),end=step.offset+part.length;
+      // Say where this page sits so the model can request the next page instead of re-reading the same one.
+      return end<content.length||step.offset>0?`[${step.path}: characters ${step.offset}-${end} of ${content.length}${end<content.length?`; next page: {"tool":"read","path":"${step.path}","offset":${end}}`:''}]\n${part}`:part;
     }
     // Scaffold mode: manifests/configs of a directory that did not exist at the base commit need no task assignment.
     const scaffold=scaffoldWritable(step.path,this.baseline(job));
@@ -229,7 +231,7 @@ export class Agents {
         }else result=repeatedRead(history,action)??await this.executeTool(job,{...task,files:created},action);
         await this.store.event(job.id,'tool.result',{taskId:task.id,step,tool:action.tool,result:action.tool==='read'||action.tool==='search'?{chars:result.length}:result.slice(0,4000)});
         if(action.tool==='finish'){await this.store.event(job.id,'tests.authored',{taskId:task.id,files:created,summary:result});return result;}
-        history.push({action:action.tool==='write'?{...action,content:'[saved]'}:action,result:result.slice(-12000)});
+        history.push({action:action.tool==='write'?{...action,content:'[saved]'}:action,result:keepResult(action.tool,result)});
       }catch(error){const result=errorText(error);history.push({action,result});await this.store.event(job.id,'tool.error',{taskId:task.id,step,error:result});}
     }
     throw new Error('Test authoring exceeded tool-step limit');
@@ -265,7 +267,7 @@ export class Agents {
         const result=await this.executeTool(job,task,action);
         await this.store.event(job.id,'tool.result',{taskId:task.id,step,tool:action.tool,result:action.tool==='read'||action.tool==='search'?{chars:result.length}:result.slice(0,4000)});
         if(action.tool==='finish')return;
-        history.push({action:action.tool==='write'?{...action,content:'[saved]'}:action,result:result.slice(-12000)});
+        history.push({action:action.tool==='write'?{...action,content:'[saved]'}:action,result:keepResult(action.tool,result)});
       }catch(error){if(error instanceof ClarificationNeeded||error instanceof StallError||error instanceof ProviderUnavailable)throw error;const result=errorText(error);history.push({action,result});await this.store.event(job.id,'tool.error',{taskId:task.id,step,error:result});}
     }
     throw new Error('Task exceeded tool-step limit');
@@ -284,13 +286,19 @@ export class Agents {
  * Open-weight models sometimes re-read the same unchanged file in a loop. If an identical read is still
  * inside the visible tool window (last 6 steps) and the file was not edited since, answer with a nudge.
  */
-export function repeatedRead(history:{action:{tool:string;path?:string};result:string}[],action:{tool:string;path?:string}):string|undefined{
+/** Reads keep their beginning (page header and file start); command output keeps its end (where errors are). */
+export function keepResult(tool:string,result:string,limit=12000):string{
+  if(result.length<=limit)return result;
+  return tool==='read'?`${result.slice(0,limit)}\n[cut at ${limit} characters to save context; read again with a larger offset for the rest]`:result.slice(-limit);
+}
+export function repeatedRead(history:{action:{tool:string;path?:string;offset?:number};result:string}[],action:{tool:string;path?:string;offset?:number}):string|undefined{
   if(action.tool!=='read'||!action.path)return undefined;
   const window=history.slice(-6);
   for(let i=window.length-1;i>=0;i--){
     const h=window[i]!;
     if(h.action.path===action.path&&['write','replace','delete'].includes(h.action.tool))return undefined;
-    if(h.action.tool==='read'&&h.action.path===action.path&&!h.result.startsWith('You already read'))
+    // A different page (offset) of the same file is not a repeat.
+    if(h.action.tool==='read'&&h.action.path===action.path&&(h.action.offset??0)===(action.offset??0)&&!h.result.startsWith('You already read'))
       return `You already read ${action.path} and it has not changed; its full content is in recentTools above. Do not read it again: act now with replace (exact oldText from that content), write, check or finish.`;
   }
   return undefined;
