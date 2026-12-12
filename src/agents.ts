@@ -305,7 +305,21 @@ export class Agents {
         }
         const repeat=openKey&&openFiles.has(openKey)?`You already read ${openKey.replace(/@\d+$/,"")} and it has not changed; it is in openFiles["${openKey}"]. Do not read it again${(/next page: (\{[^}]*\})/.exec(openFiles.get(openKey)??'')??[])[1]?`; for the rest of the file request the next page: ${/next page: (\{[^}]*\})/.exec(openFiles.get(openKey)??'')![1]}`:''}. Act now with replace (exact oldText from that content), write, check or finish.`:repeatedRead(history,action);
         if(repeat){history.push({action,result:repeat});await this.store.event(job.id,'tool.repeat_blocked',{taskId:task.id,step,path:'path'in action?action.path:undefined});
-          if(history.slice(-3).length===3&&history.slice(-3).every(h=>h.result.startsWith('You already read')))throw new StallError(`Developer stalled: re-read ${'path'in action?action.path:'a file'} repeatedly without editing`);
+          const repeats=history.slice(-3).filter(h=>h.result.startsWith('You already read')).length;
+          // A model that keeps re-reading has usually finished or lost its way: the factory runs the checks itself.
+          if(repeats===2){
+            const verdict=await this.autoCheck(job,task);
+            history.push({action:{tool:'check',script:'(run by the factory)'},result:`The factory ran the checks for you: ${verdict.summary}. ${verdict.passed?'They pass: if the task is complete, call finish now; otherwise make your next edit.':'Fix the failures shown with replace.'}`});
+            await this.store.event(job.id,'tool.auto_check',{taskId:task.id,step,passed:verdict.passed});
+          }
+          if(history.slice(-4).filter(h=>h.result.startsWith('You already read')).length>=3){
+            // Finish only on deterministic evidence: task files changed and checks pass. Gates and the reviewer verify again later.
+            const changed=(await git(job.worktree!,'diff','--name-only',job.baseHead!).catch(()=>'')).split('\n').some(f=>task.files.includes(f.trim()))
+              ||(await git(job.worktree!,'status','--porcelain').catch(()=>'')).split('\n').some(l=>task.files.includes(l.slice(3).trim()));
+            const verdict=changed?await this.autoCheck(job,task):{passed:false,summary:'no task file changed'};
+            if(changed&&verdict.passed){await this.store.event(job.id,'task.auto_finished',{taskId:task.id,step,reason:'developer stopped making progress; task files changed and checks pass'});return;}
+            throw new StallError(`Developer stalled: re-read ${'path'in action?action.path:'a file'} repeatedly without editing (${verdict.summary})`);
+          }
           continue;}
         const result=await this.executeTool(job,task,action);
         await this.store.event(job.id,'tool.result',{taskId:task.id,step,tool:action.tool,result:action.tool==='read'||action.tool==='search'?{chars:result.length}:result.slice(0,4000)});
@@ -317,6 +331,18 @@ export class Agents {
       }catch(error){if(error instanceof ClarificationNeeded||error instanceof StallError||error instanceof ProviderUnavailable)throw error;const result=errorText(error);history.push({action,result});await this.store.event(job.id,'tool.error',{taskId:task.id,step,error:result});}
     }
     throw new Error('Task exceeded tool-step limit');
+  }
+  /** Typecheck (or build) and test, run by the factory itself: deterministic evidence, never the agent's claim. */
+  private async autoCheck(job:Job,task:Task):Promise<{passed:boolean;summary:string}>{
+    const scripts=job.analysis!.scripts,names=[scripts.typecheck?'typecheck':'build','test'].filter(n=>scripts[n]||n==='build'||n==='test');
+    const parts:string[]=[];let passed=true;
+    for(const name of names){
+      try{const r=JSON.parse(await this.executeTool(job,task,{tool:'check',script:name} as Step)) as {passed?:boolean;code?:number;evidence?:string;stdout?:string;stderr?:string};
+        const ok=r.passed===true||r.code===0;passed&&=ok;
+        parts.push(`${name} ${ok?'passed':'FAILED: '+String(r.evidence??((r.stderr??'')+(r.stdout??''))).slice(-1500)}`);}
+      catch(error){passed=false;parts.push(`${name} could not run: ${errorText(error).slice(0,300)}`);}
+    }
+    return {passed,summary:parts.join('; ')};
   }
   async review(job:Job):Promise<Review>{
     const diff=await git(job.worktree!,'diff','--no-ext-diff','--unified=3',job.baseHead!,'HEAD');
