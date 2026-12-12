@@ -25,7 +25,7 @@ export function degenerateOutput(text:string):boolean {
 const PROVIDER_FAULT=/HTTP (500|502|503|504)|fetch failed|ECONNRESET|ECONNREFUSED|aborted|timeout|degenerate/i;
 export class ModelClient {
   constructor(readonly config:Config,readonly store:Store){}
-  async request(job:Job,role:string,messages:Message[],schema?:Record<string,unknown>,toolProbe=false):Promise<{content:string;toolCalls:unknown;usage:Usage}> {
+  async request(job:Job,role:string,messages:Message[],schema?:Record<string,unknown>,toolProbe=false):Promise<{content:string;toolCalls:unknown;usage:Usage;truncated?:boolean}> {
     const c=this.config.model;
     const model=role==='review'?c.reviewerModel??c.model:c.model;
     if(!c.approvedOpenWeightModels.includes(model)) throw new Error('Runtime model is not explicitly approved as open-weight');
@@ -68,13 +68,17 @@ export class ModelClient {
     if(c.requireUsage&&usage.total===null) throw new Error('Provider did not report token usage; configure supported accounting before running');
     if(job.usage.reduce((n,u)=>n+(u.total??0),0)>this.config.limits.maxTokens) throw new Error('Provider response exhausted token budget');
     const message=c.protocol==='openai-chat'
-      ? z.object({choices:z.array(z.object({message:z.object({content:z.string().nullable().optional(),tool_calls:z.unknown().optional()}).passthrough()})).min(1)}).parse(data).choices[0]!.message
+      ? z.object({choices:z.array(z.object({message:z.object({content:z.string().nullable().optional(),tool_calls:z.unknown().optional()}).passthrough()}).passthrough()).min(1)}).parse(data).choices[0]!.message
       : z.object({message:z.object({content:z.string().optional(),tool_calls:z.unknown().optional()}).passthrough()}).parse(data).message;
     const content=message.content??'';
+    // An answer cut off by the output cap is unparseable; say so, so the retry asks for a smaller step.
+    const finish=c.protocol==='openai-chat'?String((data.choices as {finish_reason?:unknown}[])[0]?.finish_reason??''):'';
+    const truncated=finish==='length'||(c.maxOutputTokens!==undefined&&usage.output!==null&&usage.output>=c.maxOutputTokens);
+    if(truncated)await this.store.event(job.id,'model.truncated',{role,outputTokens:usage.output,finish});
     if(!content.trim()&&!message.tool_calls)throw new Error(`Model returned no answer text (output budget used: ${usage.output??'unknown'} tokens; hidden reasoning may have consumed it)`);
     if(degenerateOutput(content))throw new Error(`Model output degenerate (provider fault): ${content.slice(0,40)}…`);
     await this.store.prompt(job.id,{call:job.modelCalls,role,model,at:now(),durationMs:Date.now()-start,usage,messages,response:content,toolCalls:message.tool_calls});
-    return {content,toolCalls:message.tool_calls,usage};
+    return {content,toolCalls:message.tool_calls,usage,truncated};
   }
   /**
    * normalize repairs harmless model habits (echoed keys) before strict parsing;
@@ -88,6 +92,7 @@ export class ModelClient {
     for(let attempt=0;attempt<=this.config.limits.retries;attempt++){
       try{
         const response=await this.request(job,role,messages,jsonSchema);
+        if(response.truncated){lastText=response.content.slice(-300);throw new Error(`OUTPUT CUT OFF: your answer reached the ${response.usage.output} token output limit and was truncated, so it is not valid JSON. Do one smaller step: write at most ~150 lines per action (create a short file first, then add to it with replace), never a whole large file at once.`);}
         const text=lastText=response.content.trim().replace(/^```(?:json)?\s*/,'').replace(/\s*```$/,'');
         let raw=parseJsonLoose(text);
         if(raw&&typeof raw==='object'&&!Array.isArray(raw))delete (raw as Record<string,unknown>).$schema;
