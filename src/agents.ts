@@ -270,7 +270,7 @@ export class Agents {
       for(const pass of [false,true])for(const k of [...openFiles.keys()]){if(total<=100000||openFiles.size<=1)break;if(k===key||own(k)!==pass)continue;total-=openFiles.get(k)!.length;openFiles.delete(k);}};
     // Exploration budget: models that read the whole repository never start editing. After this many reads without an
     // edit, further reads are refused until the agent writes something.
-    const READ_BUDGET=10;let readsSinceEdit=0;
+    const READ_BUDGET=10;let readsSinceEdit=0;const nudged=new Set<string>();
     const forget=(path:string)=>{for(const k of [...openFiles.keys()])if(k.startsWith(`${path}@`))openFiles.delete(k);};
     for(let step=0;step<this.config.limits.maxToolSteps;step++){
       if(Date.now()>=deadline)throw new Error('Task timeout exceeded');
@@ -289,8 +289,13 @@ export class Agents {
           history.push({action,result:answer});continue;
         }
         const openKey=action.tool==='read'?`${action.path}@${action.offset??0}`:'';
-        if((action.tool==='read'||action.tool==='search')&&readsSinceEdit>=READ_BUDGET){
-          history.push({action,result:`Read budget used: ${readsSinceEdit} reads without an edit and ${openFiles.size} files are in openFiles. Stop exploring and write the code now: create new files with write (e.g. ${task.files.find(f=>!existsSync(join(job.worktree!,f)))??task.files[0]}) or edit with replace. Reads are allowed again after your next edit.`});
+        // Past the budget a read is refused once as a nudge; asking again for the same unseen file means it is needed.
+        const readKey=action.tool==='read'?`read:${action.path}`:action.tool==='search'?`search:${action.query}`:'';
+        const insist=readKey!==''&&nudged.has(readKey)&&!(action.tool==='read'&&[...openFiles.keys()].some(k=>k.replace(/@\d+$/,'')===action.path));
+        if(insist)nudged.delete(readKey);
+        if((action.tool==='read'||action.tool==='search')&&readsSinceEdit>=READ_BUDGET&&!insist){
+          nudged.add(readKey);
+          history.push({action,result:`Read budget used: ${readsSinceEdit} reads without an edit and ${openFiles.size} files are in openFiles. Stop exploring and write the code now: create new files with write (e.g. ${task.files.find(f=>!existsSync(join(job.worktree!,f)))??task.files[0]}) or edit with replace. Reads are allowed again after your next edit (if you truly need this unseen file, ask for it once more).`});
           await this.store.event(job.id,'tool.read_budget',{taskId:task.id,step,reads:readsSinceEdit});
           // A model that ignores three refusals in a row will not recover in this context: retry the task fresh.
           if(history.slice(-3).length===3&&history.slice(-3).every(h=>h.result.startsWith('Read budget used')))throw new StallError(`Developer stalled: kept reading after the read budget was used, without editing. On retry, write code after at most ${READ_BUDGET} reads`);
