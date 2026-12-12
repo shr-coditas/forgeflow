@@ -220,12 +220,14 @@ export class Agents {
           history.push({action,result:answer});continue;
         }
         const repeat=repeatedRead(history,action);
-        if(repeat){history.push({action,result:repeat});await this.store.event(job.id,'tool.repeat_blocked',{taskId:task.id,step,path:'path'in action?action.path:undefined});continue;}
+        if(repeat){history.push({action,result:repeat});await this.store.event(job.id,'tool.repeat_blocked',{taskId:task.id,step,path:'path'in action?action.path:undefined});
+          if(history.slice(-3).length===3&&history.slice(-3).every(h=>h.result.startsWith('You already read')))throw new StallError(`Developer stalled: re-read ${'path'in action?action.path:'a file'} repeatedly without editing`);
+          continue;}
         const result=await this.executeTool(job,task,action);
         await this.store.event(job.id,'tool.result',{taskId:task.id,step,tool:action.tool,result:action.tool==='read'||action.tool==='search'?{chars:result.length}:result.slice(0,4000)});
         if(action.tool==='finish')return;
         history.push({action:action.tool==='write'?{...action,content:'[saved]'}:action,result:result.slice(-12000)});
-      }catch(error){if(error instanceof ClarificationNeeded)throw error;const result=errorText(error);history.push({action,result});await this.store.event(job.id,'tool.error',{taskId:task.id,step,error:result});}
+      }catch(error){if(error instanceof ClarificationNeeded||error instanceof StallError)throw error;const result=errorText(error);history.push({action,result});await this.store.event(job.id,'tool.error',{taskId:task.id,step,error:result});}
     }
     throw new Error('Task exceeded tool-step limit');
   }
@@ -254,3 +256,6 @@ export function repeatedRead(history:{action:{tool:string;path?:string};result:s
   }
   return undefined;
 }
+
+/** Raised when an agent loops without progress; ends the attempt early so the controller retries with fresh context. */
+export class StallError extends Error {}

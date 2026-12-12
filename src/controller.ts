@@ -39,6 +39,7 @@ export class Controller {
         await this.store.save(job);await this.store.event(job.id,'job.recovered',{status:'paused'});
       }
       this.jobs.set(job.id,job);
+      if(job.input.requirement==='Model connection probe'&&job.input.repository==='.'){if(job.status!=='done'&&job.status!=='failed'){job.status='done';job.phase='probe-complete';await this.store.save(job);}continue;}
       if(job.status==='paused'||job.status==='queued')this.startHeartbeat(job);
     }
   }
@@ -246,7 +247,7 @@ export class Controller {
   async probe():Promise<Job>{
     // The probe is a connectivity check, not a job: it must never appear on the organizer's board.
     const job=await this.create({repository:'.',requirement:'Model connection probe'},{report:false});job.status='running';job.phase='model-probe';
-    try{await this.model.probe(job);job.status='paused';job.phase='probe-complete';}catch(error){job.status='failed';job.error=redact(errorText(error),this.store.secrets);}
+    try{await this.model.probe(job);job.status='done';job.phase='probe-complete';}catch(error){job.status='failed';job.error=redact(errorText(error),this.store.secrets);}
     job.endedAt=now();await this.store.save(job);this.stopHeartbeat(job);return job;
   }
   async logPath(id:string):Promise<string>{await this.get(id);const path=join(this.store.jobDir(id),'events.jsonl');if(!existsSync(path))throw new Error('No events yet');return path;}
