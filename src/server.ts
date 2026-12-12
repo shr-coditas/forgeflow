@@ -12,12 +12,13 @@ async function body(req:IncomingMessage):Promise<unknown>{
 }
 function send(res:ServerResponse,status:number,data:unknown):void{res.writeHead(status,{'Content-Type':'application/json','Cache-Control':'no-store','X-Content-Type-Options':'nosniff'});res.end(JSON.stringify(data));}
 export async function startServer(controller:Controller){
-  await controller.recover();
   const kick=()=>{
     if(controller.running.size)return;
     const job=[...controller.jobs.values()].filter(j=>j.status==='queued').sort((a,b)=>a.createdAt.localeCompare(b.createdAt))[0];
     if(job)void controller.run(job.id).catch(e=>controller.store.event(job.id,'scheduler.error',{error:errorText(e)})).finally(kick);
   };
+  controller.autoKick=kick;
+  await controller.recover();
   const server=createServer(async(req,res)=>{
     try{
       const url=new URL(req.url??'/',`http://${req.headers.host??'localhost'}`);

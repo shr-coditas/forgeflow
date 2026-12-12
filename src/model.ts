@@ -133,7 +133,24 @@ export class ModelClient {
 }
 
 /** Parse a JSON object, tolerating prose or code fences around it (common with open-weight models). */
+/** Escape raw control characters (literal newlines, tabs) inside JSON strings: a common open-weight model habit. */
+function escapeControlInStrings(text:string):string{
+  let out='',inString=false,escaped=false;
+  for(const ch of text){
+    if(inString){
+      if(escaped)escaped=false;else if(ch==='\\')escaped=true;else if(ch==='"')inString=false;
+      else if(ch<' '){out+=ch==='\n'?'\\n':ch==='\r'?'\\r':ch==='\t'?'\\t':'\\u'+ch.charCodeAt(0).toString(16).padStart(4,'0');continue;}
+    }else if(ch==='"')inString=true;
+    out+=ch;
+  }
+  return out;
+}
 export function parseJsonLoose(text:string):unknown{
+  try{return JSON.parse(text);}catch{/* try repairs below */}
+  if(/[\u0000-\u001f]/.test(text)){const fixed=escapeControlInStrings(text);if(fixed!==text)try{return parseJsonLooseInner(fixed);}catch{/* fall through */}}
+  return parseJsonLooseInner(text);
+}
+function parseJsonLooseInner(text:string):unknown{
   try{return JSON.parse(text);}catch(first){
     for(let start=text.indexOf('{');start>=0;start=text.indexOf('{',start+1)){
       let depth=0,inString=false,escaped=false;

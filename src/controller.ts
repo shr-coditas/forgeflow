@@ -20,6 +20,7 @@ import { GithubClient, IssueWatcher, gitAuthArgs, issueRequirement, parseRepoSlu
 import { errorText, now, redact, safePath } from './util.js';
 import { COMMANDS_QUESTION, commandsQuestion, parseCommandsAnswer } from './toolchain.js';
 
+const PROVIDER_QUESTION='The model endpoint is not giving usable answers';
 export class Controller {
   readonly store:Store;readonly model:ModelClient;readonly executor:Executor;readonly agents:Agents;readonly gates:QualityGates;readonly reporter:Reporter;
   readonly jobs=new Map<string,Job>();readonly running=new Map<string,Promise<void>>();
@@ -32,6 +33,29 @@ export class Controller {
     this.store=new Store(config.dataDir,secrets);this.model=new ModelClient(config,this.store);this.executor=new Executor(config);
     this.agents=new Agents(config,this.store,this.model,this.executor);this.gates=new QualityGates(config,this.store,this.executor);this.reporter=new Reporter(config,this.store);this.logs=new LogPublisher(config,this.store);
   }
+  /** Set by the server: start the next queued job. */
+  autoKick?:()=>void;
+  private providerTimers=new Map<string,NodeJS.Timeout>();
+  /** While a job waits on a failed provider or network, send a tiny request every minute and resume the job (no human intervention) once it answers. */
+  private watchProvider(job:Job):void{
+    if(this.providerTimers.has(job.id))return;
+    let busy=false;
+    const timer=setInterval(()=>{if(busy)return;busy=true;void (async()=>{
+      try{
+        const current=this.jobs.get(job.id)??job;
+        if(current.status!=='paused'||!current.providerWait){clearInterval(timer);this.providerTimers.delete(job.id);return;}
+        const r=await this.model.request(current,'probe',[{role:'user',content:'Reply with the single word: pong'}]);
+        if(!r.content.trim())throw new Error('empty answer');
+        for(const q of current.clarifications)if(!q.answer&&q.question.startsWith(PROVIDER_QUESTION))q.answer='auto: provider answered again; resumed by the factory';
+        if(current.clarifications.some(q=>!q.answer))return;
+        delete current.providerWait;current.status='queued';current.phase='queued';delete current.error;
+        await this.store.save(current);await this.store.event(current.id,'job.auto_resumed',{reason:'model provider healthy again'});
+        clearInterval(timer);this.providerTimers.delete(job.id);this.autoKick?.();
+      }catch(error){await this.store.event(job.id,'provider.still_down',{error:errorText(error).slice(0,300)});}
+      finally{busy=false;}
+    })();},60000);
+    this.providerTimers.set(job.id,timer);
+  }
   async recover():Promise<void>{
     for(const job of await this.store.list()){
       if(job.status==='running'){
@@ -42,6 +66,7 @@ export class Controller {
       this.jobs.set(job.id,job);
       if(job.input.requirement==='Model connection probe'&&job.input.repository==='.'){if(job.status!=='done'&&job.status!=='failed'){job.status='done';job.phase='probe-complete';await this.store.save(job);}continue;}
       if(job.status==='paused'||job.status==='queued')this.startHeartbeat(job);
+      if(job.status==='paused'&&(job.providerWait||job.clarifications.some(q=>!q.answer&&q.question.startsWith(PROVIDER_QUESTION)))){job.providerWait=true;await this.store.save(job);this.watchProvider(job);}
     }
   }
   async create(input:unknown,options:{report?:boolean}={}):Promise<Job>{
@@ -68,7 +93,7 @@ export class Controller {
     const job=await this.get(id);if(this.running.has(id))throw new Error('Job is already running');if(job.status==='done')throw new Error('Job is complete');
     for(const [index,answer]of Object.entries(answers)){const q=job.clarifications[Number(index)];if(!q||!answer.trim())throw new Error('Invalid clarification answer');q.answer=answer;}
     if(job.clarifications.some(q=>!q.answer))throw new Error('Answer all pending clarification questions before resuming');
-    job.humanInterventions++;job.pauseRequested=false;job.status='queued';delete job.error;delete job.endedAt;
+    job.humanInterventions++;job.pauseRequested=false;job.status='queued';delete job.error;delete job.endedAt;delete job.providerWait;
     for(const task of job.tasks)if(task.state==='failed')task.state='pending';
     await this.store.save(job);
   }
@@ -254,7 +279,7 @@ export class Controller {
       job.status='done';job.phase='complete';job.endedAt=now();await this.store.save(job);await this.store.event(job.id,'job.completed',{commit:job.integratedCommit});await this.reporter.heartbeat(job);await this.logs.publish(job,'done',true);this.stopHeartbeat(job);
     }catch(error){
       if(error instanceof ClarificationNeeded){await this.pauseFor(job,[error.message]);return;}
-      if(error instanceof ProviderUnavailable){await this.pauseFor(job,[`The model endpoint is not giving usable answers (${error.message.slice(0,200)}). Completed work is kept. Reply "retry" once the provider is healthy and the job continues where it stopped.`]);this.stopHeartbeat(job);return;}
+      if(error instanceof ProviderUnavailable){job.providerWait=true;await this.pauseFor(job,[`${PROVIDER_QUESTION} (${error.message.slice(0,200)}). Completed work is kept. The factory re-checks the provider every minute and continues on its own; you can also reply "retry".`]);this.watchProvider(job);return;}
       job.status='failed';job.phase='failed';job.error=redact(errorText(error),this.store.secrets);job.endedAt=now();await this.store.save(job);await this.store.event(job.id,'job.failed',{error:job.error});await this.reporter.heartbeat(job);if(job.repositoryPath)await this.logs.publish(job,'failed',true);this.stopHeartbeat(job);
     }
   }
@@ -265,5 +290,5 @@ export class Controller {
     job.endedAt=now();await this.store.save(job);this.stopHeartbeat(job);return job;
   }
   async logPath(id:string):Promise<string>{await this.get(id);const path=join(this.store.jobDir(id),'events.jsonl');if(!existsSync(path))throw new Error('No events yet');return path;}
-  close():void{for(const stop of this.heartbeats.values())stop();this.heartbeats.clear();for(const stop of this.watchers.values())stop();this.watchers.clear();}
+  close():void{for(const stop of this.heartbeats.values())stop();this.heartbeats.clear();for(const stop of this.watchers.values())stop();this.watchers.clear();for(const t of this.providerTimers.values())clearInterval(t);this.providerTimers.clear();}
 }

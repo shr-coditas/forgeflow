@@ -93,7 +93,9 @@ export interface Job {
   revision: number; changes: { id: string; requirement: string; state: 'pending' | 'applied'; createdAt: string }[];
   clarifications: { question: string; answer?: string }[]; humanInterventions: number;
   usage: UsageRecord[]; modelCalls: number; gates: GateResult[]; commits: string[];
-  pauseRequested: boolean; error?: string; integratedCommit?: string;
+  pauseRequested: boolean; error?: string;
+  /** Paused because the model provider or network failed; the factory re-checks it and resumes on its own. */
+  providerWait?: boolean; integratedCommit?: string;
   verifiedHead?: string; capabilitiesVerified?: boolean; dependenciesInstalled?: boolean;
   repairAttempts?: number;
   servicesStarted?: boolean;
