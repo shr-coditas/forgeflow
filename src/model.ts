@@ -138,6 +138,18 @@ export function parseJsonLoose(text:string):unknown{
         if(ch==='"')inString=true;else if(ch==='{')depth++;else if(ch==='}'&&--depth===0){try{return JSON.parse(text.slice(start,i+1));}catch{break;}}
       }
     }
+    // DeepSeek sometimes answers in its native tool-call markup instead of JSON: take the first invoke.
+    const dsml=dsmlAction(text);if(dsml)return dsml;
     throw first;
   }
+}
+/** <｜DSML｜ invoke name="read"><｜DSML｜ parameter name="path" string="true">a.ts</｜DSML｜ parameter>… → {"tool":"read","path":"a.ts"}. */
+export function dsmlAction(text:string):Record<string,unknown>|undefined{
+  const invoke=/invoke name="([\w-]+)">([\s\S]*?)(?:<\/[^>]*invoke>|$)/.exec(text);
+  if(!invoke||!/DSML/.test(text))return undefined;
+  const action:Record<string,unknown>={tool:invoke[1]};
+  for(const p of invoke[2]!.matchAll(/parameter name="([\w-]+)"(?: string="(true|false)")?>([\s\S]*?)<\/[^>]*parameter>/g)){
+    const raw=p[3]!;action[p[1]!]=p[2]==='false'?(()=>{try{return JSON.parse(raw);}catch{return raw;}})():raw;
+  }
+  return action;
 }
