@@ -15,6 +15,14 @@ export function normalizeUsage(protocol:'openai-chat'|'ollama-chat',response:Rec
   const input=count(usage.prompt_tokens), output=count(usage.completion_tokens), total=count(usage.total_tokens);
   return {input,output,total:total??(input===null||output===null?null:input+output)};
 }
+/** The provider is down or broken (5xx, timeouts, degenerate output): pause the job instead of failing it. */
+export class ProviderUnavailable extends Error {}
+/** A tiny unit repeated for the whole reply ("ferferfer…") means the serving GPU is broken, not that the prompt was wrong. */
+export function degenerateOutput(text:string):boolean {
+  const t=text.trim();
+  return t.length>=60&&/^([\s\S]{1,12}?)\1{12,}/.test(t.slice(0,400));
+}
+const PROVIDER_FAULT=/HTTP (500|502|503|504)|fetch failed|ECONNRESET|ECONNREFUSED|aborted|timeout|degenerate/i;
 export class ModelClient {
   constructor(readonly config:Config,readonly store:Store){}
   async request(job:Job,role:string,messages:Message[],schema?:Record<string,unknown>,toolProbe=false):Promise<{content:string;toolCalls:unknown;usage:Usage}> {
@@ -62,6 +70,7 @@ export class ModelClient {
       ? z.object({choices:z.array(z.object({message:z.object({content:z.string().nullable().optional(),tool_calls:z.unknown().optional()}).passthrough()})).min(1)}).parse(data).choices[0]!.message
       : z.object({message:z.object({content:z.string().optional(),tool_calls:z.unknown().optional()}).passthrough()}).parse(data).message;
     const content=message.content??'';
+    if(degenerateOutput(content))throw new Error(`Model output degenerate (provider fault): ${content.slice(0,40)}…`);
     await this.store.prompt(job.id,{call:job.modelCalls,role,model,at:now(),durationMs:Date.now()-start,usage,messages,response:content,toolCalls:message.tool_calls});
     return {content,toolCalls:message.tool_calls,usage};
   }
@@ -73,7 +82,7 @@ export class ModelClient {
     const jsonSchema=z.toJSONSchema(schema) as Record<string,unknown>;
     delete jsonSchema.$schema; // models echo it back as a data key
     const messages:Message[]=[{role:'system',content:system+'\nReturn only one JSON object matching this schema:\n'+JSON.stringify(jsonSchema)},{role:'user',content:user}];
-    let failure='';let lastText='';
+    let failure='';let lastText='';let providerFaults=0;
     for(let attempt=0;attempt<=this.config.limits.retries;attempt++){
       try{
         const response=await this.request(job,role,messages,jsonSchema);
@@ -87,8 +96,14 @@ export class ModelClient {
       }catch(error){
         failure=errorText(error); await this.store.event(job.id,'model.error',{role,attempt,error:failure.slice(0,1500),output:lastText.slice(0,1500)});lastText='';
         if(/budget|deadline|credential|not explicitly approved|did not report token|HTTP (401|403|404)/i.test(failure)) throw error;
-        // Shared GPUs return 502/503 while restarting; the provider asks for a 10-20s wait.
-        if(attempt<this.config.limits.retries&&/HTTP (502|503|504)|fetch failed|ECONNRESET|aborted|timeout/i.test(failure))await new Promise(r=>setTimeout(r,15000));
+        // Shared GPUs return 502/503 (or garbage) while restarting; the provider asks for a 10-20s wait.
+        // Provider faults do not spend the prompt's retry budget: wait up to ~3 minutes, then pause the job for a human.
+        if(PROVIDER_FAULT.test(failure)){
+          providerFaults++;
+          if(providerFaults>8)throw new ProviderUnavailable(`Model endpoint unavailable after ${providerFaults} attempts: ${failure.slice(0,300)}`);
+          await this.store.event(job.id,'model.provider_fault',{role,providerFaults,waitMs:20000});
+          await new Promise(r=>setTimeout(r,20000));attempt--;continue;
+        }
         else if(attempt<this.config.limits.retries) messages.push({role:'user',content:`Previous response failed validation: ${failure.slice(0,1500)}. Correct it. Return valid JSON.`});
       }
     }

@@ -5,7 +5,7 @@ import { z } from 'zod';
 import type { Config } from './config.js';
 import { ChangePlan, Plan, Specification, type Job, type Task, Review } from './types.js';
 import { Store } from './store.js';
-import { ModelClient } from './model.js';
+import { ModelClient, ProviderUnavailable } from './model.js';
 import { Executor } from './process.js';
 import { errorText, isProtected, isSensitive, isTestPath, safeNewTestPath, safePath, scriptName } from './util.js';
 import { applyChange, validateGraph } from './scheduler.js';
@@ -266,7 +266,7 @@ export class Agents {
         await this.store.event(job.id,'tool.result',{taskId:task.id,step,tool:action.tool,result:action.tool==='read'||action.tool==='search'?{chars:result.length}:result.slice(0,4000)});
         if(action.tool==='finish')return;
         history.push({action:action.tool==='write'?{...action,content:'[saved]'}:action,result:result.slice(-12000)});
-      }catch(error){if(error instanceof ClarificationNeeded||error instanceof StallError)throw error;const result=errorText(error);history.push({action,result});await this.store.event(job.id,'tool.error',{taskId:task.id,step,error:result});}
+      }catch(error){if(error instanceof ClarificationNeeded||error instanceof StallError||error instanceof ProviderUnavailable)throw error;const result=errorText(error);history.push({action,result});await this.store.event(job.id,'tool.error',{taskId:task.id,step,error:result});}
     }
     throw new Error('Task exceeded tool-step limit');
   }

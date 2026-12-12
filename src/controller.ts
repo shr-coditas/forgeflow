@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import type { Config } from './config.js';
 import { JobInput, type Job, type Task } from './types.js';
 import { Store } from './store.js';
-import { ModelClient } from './model.js';
+import { ModelClient, ProviderUnavailable } from './model.js';
 import { Executor } from './process.js';
 import { Agents, ClarificationNeeded } from './agents.js';
 import { QualityGates } from './gates.js';
@@ -221,7 +221,7 @@ export class Controller {
               task.commit=await commitTask(job,task.id,this.store);task.state='completed';delete task.error;await this.store.save(job);await this.store.event(job.id,'task.completed',{taskId:task.id,commit:task.commit});
             }catch(error){
               task.error=redact(errorText(error),this.store.secrets);
-              if(error instanceof ClarificationNeeded){task.state='pending';task.attempts--;throw error;}
+              if(error instanceof ClarificationNeeded||error instanceof ProviderUnavailable){task.state='pending';task.attempts--;throw error;}
               task.state=task.attempts<=this.config.limits.retries?'pending':'failed';await this.store.save(job);await this.store.event(job.id,'task.failed',{taskId:task.id,attempt:task.attempts,error:task.error});
               if(task.state==='failed')throw error;
             }
@@ -254,6 +254,7 @@ export class Controller {
       job.status='done';job.phase='complete';job.endedAt=now();await this.store.save(job);await this.store.event(job.id,'job.completed',{commit:job.integratedCommit});await this.reporter.heartbeat(job);await this.logs.publish(job,'done',true);this.stopHeartbeat(job);
     }catch(error){
       if(error instanceof ClarificationNeeded){await this.pauseFor(job,[error.message]);return;}
+      if(error instanceof ProviderUnavailable){await this.pauseFor(job,[`The model endpoint is not giving usable answers (${error.message.slice(0,200)}). Completed work is kept. Reply "retry" once the provider is healthy and the job continues where it stopped.`]);this.stopHeartbeat(job);return;}
       job.status='failed';job.phase='failed';job.error=redact(errorText(error),this.store.secrets);job.endedAt=now();await this.store.save(job);await this.store.event(job.id,'job.failed',{error:job.error});await this.reporter.heartbeat(job);if(job.repositoryPath)await this.logs.publish(job,'failed',true);this.stopHeartbeat(job);
     }
   }
