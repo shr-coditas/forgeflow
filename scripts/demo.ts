@@ -9,9 +9,14 @@ import { mkdtemp, mkdir, writeFile, readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { ConfigSchema } from '../src/config.js';
+import { existsSync } from 'node:fs';
+import { ConfigSchema, loadConfig } from '../src/config.js';
 import { Controller } from '../src/controller.js';
 
+// DEMO_REAL_MODEL=1 uses the model in factory.config.json (+ .env) instead of the scripted one.
+// Reporting always goes to the local stand-in so rehearsals never reach the big screen.
+const REAL = process.env.DEMO_REAL_MODEL === '1' || process.argv.includes('--real');
+if (REAL && existsSync('.env')) process.loadEnvFile('.env');
 const root = await mkdtemp(join(tmpdir(), 'forgeflow-demo-'));
 const repo = join(root, 'target');
 const sh = (...args: string[]) => execFileSync('git', ['-c', 'core.autocrlf=false', ...args], { cwd: repo, encoding: 'utf8' }).trim();
@@ -85,7 +90,8 @@ await new Promise<void>(r => model.listen(0, '127.0.0.1', r));
 // 4. Run the factory exactly as the CLI would.
 const config = ConfigSchema.parse({
   dataDir: join(root, 'data'), worktreeRoot: join(root, 'worktrees'),
-  model: { protocol: 'openai-chat', endpoint: `http://127.0.0.1:${(model.address() as AddressInfo).port}/v1/chat/completions`, model: 'scripted-demo', approvedOpenWeightModels: ['scripted-demo'], auth: 'none' },
+  model: REAL ? (await loadConfig('factory.config.json')).model
+    : { protocol: 'openai-chat', endpoint: `http://127.0.0.1:${(model.address() as AddressInfo).port}/v1/chat/completions`, model: 'scripted-demo', approvedOpenWeightModels: ['scripted-demo'], auth: 'none' },
   execution: { mode: 'host', installDependencies: false },
   reporting: { format: 'factory-floor', endpoint: `http://127.0.0.1:${(floor.address() as AddressInfo).port}/v1/events`, timeoutMs: 5000 },
 });
@@ -93,7 +99,13 @@ const controller = new Controller(config);
 const started = Date.now();
 const job = await controller.create({ repository: repo, requirement: 'Export multiply(a, b) from src/math.mjs.' });
 jobId = job.id;
+// With a real model, inject the change request as soon as development starts.
+const injector = REAL ? setInterval(() => { void controller.get(jobId).then(j => {
+  if (!changeSent && j.phase === 'development') { changeSent = true; void controller.change(jobId, 'Also export subtract(a, b) from src/math.mjs.'); console.log('\n>>> CHANGE REQUEST injected mid-run\n'); }
+}); }, 1000) : undefined;
+console.log(`model: ${config.model.model} @ ${config.model.endpoint}`);
 await controller.run(job.id);
+clearInterval(injector);
 await new Promise(r => setTimeout(r, 300)); // let fire-and-forget stage reports land
 controller.close(); model.close(); floor.close();
 
@@ -105,7 +117,9 @@ const checks: [string, boolean][] = [
   ['job finished as done', final.status === 'done'],
   ['main contains multiply (original requirement)', source.includes('export const multiply')],
   ['main contains subtract (mid-run change request)', source.includes('export const subtract')],
-  ['change request applied, not restarted (T1 kept, T2 added)', final.tasks.some(t => t.id === 'T1' && t.state === 'completed') && final.tasks.some(t => t.id === 'T2' && t.state === 'completed')],
+  ['change request applied without restarting completed work', REAL
+    ? final.changes.length > 0 && final.changes.every(c => c.state === 'applied') && final.revision > 1 && final.tasks.some(t => t.state === 'completed')
+    : final.tasks.some(t => t.id === 'T1' && t.state === 'completed') && final.tasks.some(t => t.id === 'T2' && t.state === 'completed')],
   ['commits on main are by the factory identity', log.split('\n').slice(0, -1).every(l => l.startsWith('Factory Bot'))],
   ['existing test still passes on main', (() => { try { execFileSync('node', ['--test', 'test/math.test.mjs'], { cwd: repo, stdio: 'pipe' }); return true; } catch { return false; } })()],
   ['every gate passed incl. independent review', final.gates.length > 0 && final.gates.every(g => g.passed) && final.gates.some(g => g.name === 'independent-review')],

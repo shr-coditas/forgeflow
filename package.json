@@ -13,6 +13,7 @@
     "lint": "eslint src test scripts",
     "check": "npm run build && npm run lint && npm test",
     "demo": "tsx scripts/demo.ts",
+    "demo:real": "tsx scripts/demo.ts --real",
     "mock:heartbeat": "tsx scripts/mock-heartbeat.ts"
   },
   "dependencies": { "zod": "^4.1.0" },

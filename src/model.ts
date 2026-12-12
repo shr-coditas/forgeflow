@@ -73,7 +73,9 @@ export class ModelClient {
       }catch(error){
         failure=errorText(error); await this.store.event(job.id,'model.error',{role,attempt,error:failure});
         if(/budget|deadline|credential|not explicitly approved|did not report token|HTTP (401|403|404)/i.test(failure)) throw error;
-        if(attempt<this.config.limits.retries) messages.push({role:'user',content:`Previous response failed validation: ${failure.slice(0,1500)}. Correct it. Return valid JSON.`});
+        // Shared GPUs return 502/503 while restarting; the provider asks for a 10-20s wait.
+        if(attempt<this.config.limits.retries&&/HTTP (502|503|504)|fetch failed|ECONNRESET|aborted|timeout/i.test(failure))await new Promise(r=>setTimeout(r,15000));
+        else if(attempt<this.config.limits.retries) messages.push({role:'user',content:`Previous response failed validation: ${failure.slice(0,1500)}. Correct it. Return valid JSON.`});
       }
     }
     throw new Error(`Model ${role} failed after at most two retries: ${failure}`);

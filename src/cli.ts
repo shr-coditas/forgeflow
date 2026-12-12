@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { readFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
 import { loadConfig } from './config.js';
 import { Controller } from './controller.js';
 import { startServer } from './server.js';
@@ -17,11 +18,13 @@ Usage: npm start -- <command> [arguments] [--config factory.config.json]
   pause <job-id>            Request pause through the running control API
   resume <job-id> [answers.json]  Resume through the running control API
   report <job-id>           Retry pending reports (at most two retries each)
+  floor-check               Send stages + one heartbeat to Factory Floor (never sends done)
 
 Use --config to select an alternate configuration file. Credentials are read
-only from the environment variable names configured in that file.
+only from the environment (a local .env file is loaded if present; it is git-ignored).
 `;
 async function main():Promise<void>{
+  if(existsSync('.env'))process.loadEnvFile('.env');
   const args=process.argv.slice(2);let configPath='factory.config.json';const flag=args.indexOf('--config');if(flag>=0){configPath=args[flag+1]??configPath;args.splice(flag,2);}
   const command=args[0];if(!command||command==='help'||command==='--help'){process.stdout.write(help);return;}
   const config=await loadConfig(configPath),controller=new Controller(config);
@@ -36,6 +39,13 @@ async function main():Promise<void>{
       if(!args[1])throw new Error('Provide a job JSON file');
       const job=await controller.create(JSON.parse(await readFile(args[1],'utf8')));await controller.run(job.id);
       process.stdout.write(JSON.stringify({id:job.id,status:job.status,commit:job.integratedCommit,error:job.error},null,2)+'\n');if(job.status!=='done')process.exitCode=1;return;
+    }
+    if(command==='floor-check'){
+      const {endpoint,keyEnv}=config.reporting;if(!endpoint)throw new Error('reporting.endpoint is not configured');
+      const send=async(body:unknown)=>{const r=await fetch(endpoint,{method:'POST',headers:{'Content-Type':'application/json',Authorization:`Bearer ${process.env[keyEnv]??''}`},body:JSON.stringify(body),signal:AbortSignal.timeout(5000)});process.stdout.write(`${r.status} ${await r.text()}\n`);if(!r.ok)process.exitCode=1;};
+      const {pipelineEvent}=await import('./factoryFloor.js');
+      await send(pipelineEvent('probe'));
+      await send({type:'heartbeat',stage:'probe',status:'working',now:'Factory online: connectivity check before the reveal'});return;
     }
     if(!args[1])throw new Error('Provide a job ID');
     if(command==='status'){process.stdout.write(JSON.stringify(await controller.get(args[1]),null,2)+'\n');return;}

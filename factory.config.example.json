@@ -4,24 +4,42 @@
   "port": 4310,
   "model": {
     "protocol": "openai-chat",
-    "endpoint": "http://127.0.0.1:8000/v1/chat/completions",
-    "model": "REPLACE_WITH_APPROVED_QWEN_MODEL_ID",
-    "approvedOpenWeightModels": ["REPLACE_WITH_APPROVED_QWEN_MODEL_ID"],
+    "endpoint": "https://tokens.therixai.com/v1/chat/completions",
+    "model": "qwen3-coder-next",
+    "approvedOpenWeightModels": [
+      "qwen3-coder-next"
+    ],
     "keyEnv": "FACTORY_MODEL_KEY",
     "auth": "bearer",
     "structuredOutput": "prompt",
     "nativeTools": false,
-    "requireUsage": true
+    "requireUsage": true,
+    "timeoutMs": 300000,
+    "maxOutputTokens": 4096
   },
-  "execution": { "mode": "docker", "installDependencies": true },
+  "execution": {
+    "mode": "host",
+    "installDependencies": true
+  },
   "reporting": {
     "format": "factory-floor",
-    "endpoint": "http://127.0.0.1:4311/v1/events",
-    "questionEndpoint": "http://127.0.0.1:4311/questions",
+    "endpoint": "https://factory-floor.therixai.com/v1/events",
     "intervalMs": 60000,
     "timeoutMs": 5000,
     "teamId": "forgeflow",
-    "statuses": { "queued":"queued", "running":"running", "paused":"paused", "failed":"failed", "done":"done" }
+    "statuses": {
+      "queued": "queued",
+      "running": "running",
+      "paused": "paused",
+      "failed": "failed",
+      "done": "done"
+    },
+    "keyEnv": "FACTORY_REPORT_KEY"
   },
-  "knowledgeFiles": []
+  "knowledgeFiles": [],
+  "worktreeRoot": ".factory/worktrees",
+  "limits": {
+    "maxTokens": 2000000,
+    "maxModelCalls": 400
+  }
 }
