@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdir, readFile, rename, writeFile, lstat, realpath } from 'node:fs/promises';
+import { mkdir, readFile, rename, writeFile, lstat, realpath, unlink } from 'node:fs/promises';
 import { dirname, isAbsolute, relative, resolve, sep } from 'node:path';
 
 export const now = () => new Date().toISOString();
@@ -10,7 +10,15 @@ export async function atomicJson(path: string, value: unknown): Promise<void> {
   await mkdir(dirname(path), { recursive: true });
   const temp = `${path}.${randomUUID()}.tmp`;
   await writeFile(temp, JSON.stringify(value, null, 2), { mode: 0o600 });
-  await rename(temp, path);
+  // Windows refuses to rename over a file another process (an editor, a log tailer, a dashboard) has open: retry briefly.
+  for (let attempt = 0; ; attempt++) {
+    try { await rename(temp, path); return; }
+    catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (attempt >= 40 || (code !== 'EPERM' && code !== 'EBUSY' && code !== 'EACCES')) { await unlink(temp).catch(() => undefined); throw error; }
+      await new Promise(r => setTimeout(r, 50 + attempt * 25));
+    }
+  }
 }
 export function redact(text: string, secrets: string[] = []): string {
   let result = text;

@@ -22,8 +22,10 @@ export function degenerateOutput(text:string):boolean {
   const t=text.trim();
   return t.length>=60&&/^([\s\S]{1,12}?)\1{12,}/.test(t.slice(0,400));
 }
-const PROVIDER_FAULT=/HTTP (500|502|503|504)|fetch failed|ECONNRESET|ECONNREFUSED|aborted|timeout|degenerate/i;
+const PROVIDER_FAULT=/HTTP (402|429|500|502|503|504)|fetch failed|ECONNRESET|ECONNREFUSED|aborted|timeout|degenerate/i;
 export class ModelClient {
+  /** OpenRouter says "can only afford N" when the balance is nearly spent: cap output to that for a while instead of failing. */
+  private afford?:{tokens:number;until:number};
   constructor(readonly config:Config,readonly store:Store){}
   async request(job:Job,role:string,messages:Message[],schema?:Record<string,unknown>,toolProbe=false):Promise<{content:string;toolCalls:unknown;usage:Usage;truncated?:boolean}> {
     const c=this.config.model;
@@ -39,7 +41,8 @@ export class ModelClient {
     if(c.auth==='bearer') headers.Authorization=`Bearer ${key}`;
     if(c.auth==='header') headers[c.authHeader]=key!;
     // Probes need a few tokens; a degenerate repetition loop must not burn the full output budget.
-    const maxTokens=Math.min(role==='probe'?256:c.maxOutputTokens,this.config.limits.maxTokens-used);
+    if(this.afford&&Date.now()>this.afford.until)this.afford=undefined;
+    const maxTokens=Math.min(role==='probe'?256:c.maxOutputTokens,this.config.limits.maxTokens-used,this.afford?.tokens??Infinity);
     const body:Record<string,unknown>={model,messages,stream:false};
     if(c.protocol==='openai-chat'){
       body.max_tokens=maxTokens; body.temperature=0;
@@ -58,7 +61,11 @@ export class ModelClient {
     // A connectivity probe must fail fast; a hung connection should not cost the full generation timeout.
     const timeout=Math.min(role==='probe'?Math.min(60000,c.timeoutMs):c.timeoutMs,Math.max(1,(job.deadline??Infinity)-Date.now()));
     const response=await fetch(c.endpoint,{method:'POST',headers,body:JSON.stringify(body),signal:AbortSignal.timeout(timeout)});
-    if(!response.ok) throw new Error(`Model HTTP ${response.status}: ${(await response.text()).slice(0,1000)}`);
+    if(!response.ok){
+      const text=(await response.text()).slice(0,1000),m=response.status===402?/can only afford (\d+)/.exec(text):null;
+      if(m){this.afford={tokens:Math.max(1024,Number(m[1])-64),until:Date.now()+600000};await this.store.event(job.id,'model.output_capped',{tokens:this.afford.tokens,reason:'remaining provider credit'});}
+      throw new Error(`Model HTTP ${response.status}: ${text}`);
+    }
     const raw=await response.text();
     if(raw.length>this.config.limits.maxOutputBytes*4) throw new Error('Model response exceeds size limit');
     const data=JSON.parse(raw) as Record<string,unknown>;
@@ -102,14 +109,17 @@ export class ModelClient {
         return value;
       }catch(error){
         failure=errorText(error); await this.store.event(job.id,'model.error',{role,attempt,error:failure.slice(0,1500),output:lastText.slice(0,1500)});lastText='';
-        if(/budget|deadline|credential|not explicitly approved|did not report token|HTTP (401|403|404)/i.test(failure)) throw error;
+        // A 402/429 body says "in_flight_budget_exhausted"; that is the provider's credit limit, not the factory's own budget.
+        if(!/HTTP (402|429)/.test(failure)&&/budget|deadline|credential|not explicitly approved|did not report token|HTTP (401|403|404)/i.test(failure)) throw error;
         // Shared GPUs return 502/503 (or garbage) while restarting; the provider asks for a 10-20s wait.
         // Provider faults do not spend the prompt's retry budget: wait up to ~3 minutes, then pause the job for a human.
         if(PROVIDER_FAULT.test(failure)){
           providerFaults++;
           if(providerFaults>8)throw new ProviderUnavailable(`Model endpoint unavailable after ${providerFaults} attempts: ${failure.slice(0,300)}`);
-          await this.store.event(job.id,'model.provider_fault',{role,providerFaults,waitMs:20000});
-          await new Promise(r=>setTimeout(r,20000));attempt--;continue;
+          // 402/429 are credit or rate limits (OpenRouter asks for a Retry-After of about 120s): wait longer.
+          const waitMs=/HTTP (402|429)/.test(failure)?60000:20000;
+          await this.store.event(job.id,'model.provider_fault',{role,providerFaults,waitMs});
+          await new Promise(r=>setTimeout(r,waitMs));attempt--;continue;
         }
         else if(attempt<this.config.limits.retries) messages.push({role:'user',content:`Previous response failed validation: ${failure.slice(0,1500)}. Correct it. Return valid JSON.`});
       }

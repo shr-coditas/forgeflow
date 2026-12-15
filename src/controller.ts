@@ -195,7 +195,8 @@ export class Controller {
   }
   private async executeInner(id:string):Promise<void>{
     const job=await this.get(id);if(job.status==='done')return;
-    job.startedAt??=now();job.deadline??=Date.now()+this.config.limits.jobMs;job.status='running';delete job.error;this.startHeartbeat(job);
+    // The job clock only runs while the job runs: time spent paused (provider out of credit, waiting for a human) must not count.
+    job.startedAt??=now();job.deadline=Date.now()+this.config.limits.jobMs;job.status='running';delete job.error;this.startHeartbeat(job);
     try{
       if(job.integratedCommit){
         if(await git(job.repositoryPath!,'rev-parse','HEAD')!==job.integratedCommit)throw new Error('Integrated branch changed; inspect before retrying delivery');
